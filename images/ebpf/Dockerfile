@@ -50,7 +50,7 @@ RUN go version && \
     go mod download golang.org/x/net go.opentelemetry.io/collector/config/configgrpc go.opentelemetry.io/collector/config/confighttp && \
     make -C .obi-src generate BPF2GO=/go/bin/bpf2go BPF_TARGETS=amd64,arm64 && \
     MISE_CONFIG_ROOT=/src/beyla BPF2GO=/go/bin/bpf2go BPF_CLANG=clang BPF_TARGETS=amd64,arm64 bash .mise/tasks/generate/beyla && \
-    go mod vendor && go mod verify
+    go mod tidy && go mod vendor && go mod verify
 COPY --from=javaagent /build/build/obi-java-agent.jar vendor/go.opentelemetry.io/obi/pkg/internal/java/embedded/obi-java-agent.jar
 
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS build
