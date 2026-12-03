@@ -42,9 +42,10 @@ jobs:
           buildkitd-config-inline: |
             [worker.oci]
               max-parallelism = 1
+      - name: Install the checksum-locked vulnerability scanner
+        run: python3 scripts/images-install-trivy.py --lock versions.lock.json
       - name: Build eBPF only, with SBOM and provenance, and scan the exact OCI bytes
         run: |
-          python3 scripts/images-install-trivy.py --lock versions.lock.json
           python3 scripts/images-ci-space.py --prepare
           python3 scripts/images-release.py check
           python3 scripts/images-release.py build --component beyla --version "$ELVEN_EBPF_VERSION" --platform linux/amd64,linux/arm64
