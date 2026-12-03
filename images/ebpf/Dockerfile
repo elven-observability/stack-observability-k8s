@@ -33,7 +33,16 @@ COPY --from=sources /src/beyla/.obi-src/pkg/internal/java/ ./
 COPY --from=sources /src/beyla/internal/java/agent/ agent/
 COPY --from=jni /build/target/classes/native/linux-amd64/libobijni.so agent/target/classes/native/linux-amd64/libobijni.so
 COPY --from=jni /build/target/classes/native/linux-aarch64/libobijni.so agent/target/classes/native/linux-aarch64/libobijni.so
-RUN gradle --no-daemon --max-workers=2 --console=plain build generateLicenseReport -x buildNativeLib-amd64 -x buildNativeLib-aarch64
+RUN --mount=type=cache,target=/home/gradle/.gradle,sharing=locked \
+    set -eu; output=$(mktemp); \
+    for backoff in 0 20 45; do \
+      if [ "$backoff" -gt 0 ]; then sleep "$backoff"; fi; \
+      if gradle --no-daemon --max-workers=2 --console=plain build generateLicenseReport \
+          -x buildNativeLib-amd64 -x buildNativeLib-aarch64 >"$output" 2>&1; then \
+        cat "$output"; exit 0; \
+      fi; \
+      cat "$output"; grep -q 'status code 429' "$output" || exit 1; \
+    done; exit 1
 
 FROM --platform=$BUILDPLATFORM ${GENERATOR_IMAGE} AS generated
 # Generation runs natively; cross compilation starts only in the final build stage.
