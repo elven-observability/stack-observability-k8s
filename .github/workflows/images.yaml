@@ -4,7 +4,7 @@ on:
   pull_request:
     paths: ['images/**', 'processor/**', 'charts/elven-observability/**', 'tests/**', 'elven', 'scripts/validate.py', 'scripts/test-kind.py', 'scripts/images-*.py', 'scripts/images-*.sh', 'versions.lock.json', '.github/workflows/images.yaml']
   push:
-    tags: ['v1.*']
+    tags: ['v1.*', '!v1.*-ebpf.*']
   workflow_dispatch:
     inputs:
       candidate_run:

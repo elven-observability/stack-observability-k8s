@@ -77,9 +77,11 @@
             "sha256": "069dd3c038916f31bf840422246725165c9f55821184855b9a6f9a76443278e7"
           }
         ],
-        "reason": "The official Beyla 3.42.0 binary still contains HIGH CVE-2026-78661; build pinned upstream code with patched dependencies instead of waiving the scanner.",
+        "reason": "Build pinned Beyla/OBI with security updates for CVE-2026-78661 and GHSA-vf52-ppm4-c35w; require the patched transport modules in both binaries rather than waiving the scanner.",
         "revision": "70b1a981edd77257f96025bf9f16c1cf8c6f5f7a",
         "securityOverrides": {
+          "go.opentelemetry.io/collector/config/configgrpc": "1.71.0",
+          "go.opentelemetry.io/collector/config/confighttp": "1.71.0",
           "golang.org/x/net": "0.62.0"
         },
         "type": "beyla-source-patched"
