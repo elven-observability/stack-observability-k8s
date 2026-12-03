@@ -4,7 +4,7 @@ on:
   pull_request:
     paths: ['operator/**', 'images/operator/**', 'images/autoinstrumentation/**', 'instrumentation.lock.json', 'charts/elven-instrumentation/**', 'scripts/instrumentation.py', 'scripts/images-instrumentation.py', 'scripts/images-release.py', 'scripts/images-attestations.py', 'scripts/images-install-trivy.py', 'scripts/images-install-ci-tools.sh', 'scripts/validate-instrumentation.py', 'scripts/test-instrumentation-kind.py', 'tests/test_instrumentation*.py', 'tests/test_images_attestations.py', 'tests/instrumentation-fixtures/**', '.github/workflows/instrumentation.yaml']
   push:
-    tags: ['v1.*']
+    tags: ['v1.*', '!v1.*-ebpf.*']
   workflow_dispatch:
 
 permissions:
