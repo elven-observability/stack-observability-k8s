@@ -77,7 +77,7 @@ jobs:
         with:
           name: elven-ebpf-oci
           path: evidence
-      - name: Run the native binary from the scanned archive without network or host access
+      - name: Validate the actual native eBPF configuration without starting capture
         env:
           ELVEN_ARCH: ${{ matrix.arch }}
         run: |
@@ -87,7 +87,23 @@ jobs:
           test "$(docker version --format '{{.Server.Arch}}')" = "$ELVEN_ARCH"
           docker load --input beyla.oci.tar
           image=$(jq -er '.images.beyla | .tag + "@" + .digest' release.json)
-          docker run --rm --pull=never --platform "linux/$ELVEN_ARCH" --network none "$image" --version
+          config="$RUNNER_TEMP/elven-ebpf-native.yaml"
+          printf '%s\n' \
+            'attributes: {kubernetes: {enable: true}}' \
+            'discovery:' \
+            '  instrument:' \
+            '    - k8s_namespace: isolated-ci' \
+            '      k8s_deployment_name: canary' \
+            '  exclude_instrument:' \
+            '    - k8s_namespace: isolated-ci' \
+            '      k8s_pod_labels: {elven.observability/source: sdk}' \
+            '    - k8s_namespace: isolated-ci' \
+            '      k8s_pod_annotations: {elven.observability/inject: dotnet}' \
+            'otel_traces_export: {endpoint: "http://127.0.0.1:4318/v1/traces", protocol: http/protobuf}' > "$config"
+          docker run --rm --pull=never --platform "linux/$ELVEN_ARCH" --network none \
+            --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+            --mount "type=bind,src=$config,dst=/elven-native.yaml,readonly" \
+            "$image" elven-validate-config /elven-native.yaml
 
   publish:
     needs: [build-scan, native]
