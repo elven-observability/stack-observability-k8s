@@ -44,8 +44,10 @@ RUN apk add --no-cache ca-certificates curl git bash make
 COPY --from=sources /src/beyla/ /src/beyla/
 WORKDIR /src/beyla
 RUN go version && \
-    go mod edit -require=golang.org/x/net@v0.62.0 && \
-    go mod download golang.org/x/net && \
+    go mod edit -require=golang.org/x/net@v0.62.0 \
+      -require=go.opentelemetry.io/collector/config/configgrpc@v1.71.0 \
+      -require=go.opentelemetry.io/collector/config/confighttp@v1.71.0 && \
+    go mod download golang.org/x/net go.opentelemetry.io/collector/config/configgrpc go.opentelemetry.io/collector/config/confighttp && \
     make -C .obi-src generate BPF2GO=/go/bin/bpf2go BPF_TARGETS=amd64,arm64 && \
     MISE_CONFIG_ROOT=/src/beyla BPF2GO=/go/bin/bpf2go BPF_CLANG=clang BPF_TARGETS=amd64,arm64 bash .mise/tasks/generate/beyla && \
     go mod vendor && go mod verify
@@ -67,6 +69,9 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
       -ldflags="-s -w -buildid= -X github.com/grafana/beyla/v3/pkg/buildinfo.Version=3.42.0-elven.${VERSION} -X github.com/grafana/beyla/v3/pkg/buildinfo.Revision=${REVISION}" \
       -o /out/beyla ./cmd/beyla && \
     go version -m /out/beyla > /out/build-info.txt && \
+    awk '$1=="dep" && $2=="go.opentelemetry.io/collector/config/configgrpc" {grpc=$3} \
+         $1=="dep" && $2=="go.opentelemetry.io/collector/config/confighttp" {http=$3} \
+         END {exit !(grpc=="v1.71.0" && http=="v1.71.0")}' /out/build-info.txt && \
     cp go.mod go.sum /out/ && \
     go run /src/license-bundle.go vendor /usr/local/go/LICENSE /out/licenses
 
@@ -87,7 +92,8 @@ LABEL org.opencontainers.image.title="Elven eBPF" \
       org.elvenobservability.ca-source.digest="sha256:4d3337af66a9ce65aa11fb423f19061d0b202e5e25e5a156ea04b913e47cbf4c" \
       org.elvenobservability.ebpf.source-revision="70b1a981edd77257f96025bf9f16c1cf8c6f5f7a" \
       org.elvenobservability.ebpf.obi-revision="5abaf031651c103a31dfb67b129361917efaf969" \
-      org.elvenobservability.ebpf.x-net="0.62.0"
+      org.elvenobservability.ebpf.x-net="0.62.0" \
+      org.elvenobservability.ebpf.otel-transport-config="1.71.0"
 COPY --from=build /out/beyla /beyla
 COPY --from=build /out/build-info.txt /out/go.mod /out/go.sum /usr/share/elven-ebpf/build/
 COPY --from=build /out/licenses /usr/share/licenses/elven-ebpf/dependencies/

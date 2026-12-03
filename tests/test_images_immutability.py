@@ -86,8 +86,12 @@ class RemoteTagStateTests(unittest.TestCase):
 
 
 class PublicationImmutabilityTests(unittest.TestCase):
-    def publish_with_results(self, outcomes):
+    def publish_with_results(self, outcomes, component="all"):
         manifest, lock = release_fixture()
+        if component == "beyla":
+            beyla = manifest["images"]["beyla"]
+            beyla["tag"] += "-ebpf.1"
+            manifest["images"] = {"beyla": beyla}
         self.events = []
         by_tag = {image["tag"]: image for image in manifest["images"].values()}
 
@@ -110,17 +114,17 @@ class PublicationImmutabilityTests(unittest.TestCase):
             with contextlib.ExitStack() as stack:
                 for name, replacement in {
                     "evidence": lambda args: Path(folder), "load_manifest": lambda directory: manifest,
-                    "assert_release_environment": lambda version: None,
+                    "assert_release_environment": lambda version, component: None,
                     "git_state": lambda: (manifest["revision"], "0", False),
                     "sha256": lambda path: CHECKSUM, "unpack_layout": lambda *args: None,
-                    "write_json": lambda *args: None, "verify_image": lambda *args: None,
+                    "write_json": lambda *args: None, "verify_image": lambda *args, **kwargs: None,
                     "anonymous_registry": lambda: contextlib.nullcontext({}), "run": run,
                 }.items():
                     stack.enter_context(mock.patch.object(release, name, replacement))
                 stack.enter_context(mock.patch.object(release.ATTESTATIONS, "evidence_policy", return_value={"fixture": True}))
                 stack.enter_context(mock.patch.object(release.subprocess, "run", side_effect=query))
                 stack.enter_context(mock.patch("builtins.print"))
-                release.publish(SimpleNamespace(), lock)
+                release.publish(SimpleNamespace(component=component), lock)
         return manifest
 
     def assert_no_push(self):
@@ -161,7 +165,7 @@ class PublicationImmutabilityTests(unittest.TestCase):
                 preflight = stack.enter_context(mock.patch.object(release, "preflight_remote_tags"))
                 command = stack.enter_context(mock.patch.object(release, "run"))
                 with self.assertRaisesRegex(ValueError, "publication repository or release tag"):
-                    release.publish(SimpleNamespace(), lock)
+                    release.publish(SimpleNamespace(component="all"), lock)
                 preflight.assert_not_called()
                 command.assert_not_called()
 
@@ -178,6 +182,15 @@ class PublicationImmutabilityTests(unittest.TestCase):
             self.publish_with_results([OSError("crane unavailable"), absent, absent])
         self.assertEqual(len(self.events), 3)
         self.assert_no_push()
+
+    def test_standalone_ebpf_does_not_write_distribution_tags(self):
+        manifest = self.publish_with_results([lambda tag, digest: missing(tag)], component="beyla")
+        self.assertEqual({tag for op, tag in self.events if op in {"lookup", "push"}},
+                         {"docker.io/elvenobservability/elven-ebpf:v1.0.0-ebpf.1"})
+        self.assertTrue(manifest["images"]["beyla"]["signatureIdentity"].endswith(
+            "/ebpf-image.yaml@refs/tags/v1.0.0-ebpf.1"))
+        with self.assertRaises(ValueError):
+            release.release_signing_source("v1.0.0", "collector")
 
 
 if __name__ == "__main__":

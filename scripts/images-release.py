@@ -23,6 +23,7 @@ ATTESTATION_SPEC.loader.exec_module(ATTESTATIONS)
 LOCK = ROOT / "versions.lock.json"
 REPOSITORY = "elven-observability/stack-observability-k8s"
 WORKFLOW = ".github/workflows/images.yaml"
+EBPF_WORKFLOW = ".github/workflows/ebpf-image.yaml"
 ENVIRONMENT = "elven-distribution-release"
 IDENTITY_RE = r"^https://github\.com/elven-observability/stack-observability-k8s/\.github/workflows/images\.yaml@refs/tags/v1\.[0-9]+\.[0-9]+$"
 BUILD_TYPE = "https://elvenobservability.com/attestations/build/v1"
@@ -236,7 +237,7 @@ def build(args, lock):
         input_hashes = {str(path.relative_to(ROOT)): sha256(path) for path in context_files if path.is_file()}
         recipe_digest = sha256(ROOT / image["sourceBuild"]["manifest"]) if image.get("sourceBuild") else None
         archive, metadata = directory / f"{name}.oci.tar", directory / f"{name}.metadata.json"
-        tag = f"{image['distribution']['repository']}:{args.version}"
+        tag = image_tag(image['distribution']['repository'], args.version, args.component)
         command = ["docker", "buildx", "build", "--file", image["dockerfile"], "--platform", args.platform,
                    "--tag", tag, "--build-arg", f"VERSION={args.version}", "--build-arg", f"REVISION={revision}",
                    "--build-arg", f"CREATED={created}", "--build-arg", f"SOURCE_DATE_EPOCH={epoch}",
@@ -391,11 +392,27 @@ def govulncheck(args, lock):
         print("govulncheck binary-symbol analysis passed for: " + ", ".join(image["platforms"]))
 
 
-def assert_release_environment(version):
+def image_tag(repository, version, component):
+    # Keep standalone artifacts out of the full distribution's tag namespace.
+    return f"{repository}:{version}" + ("-ebpf.1" if component == "beyla" and version.startswith("v") else "")
+
+
+def release_signing_source(version, component):
+    if not re.fullmatch(r"v1\.[0-9]+\.[0-9]+", version):
+        raise ValueError("Use an exact v1.x.y component or distribution version")
+    if component == "all":
+        return WORKFLOW, f"refs/tags/{version}"
+    if component == "beyla":
+        return EBPF_WORKFLOW, f"refs/tags/{version}-ebpf.1"
+    raise ValueError("No standalone publication is authorized for this component")
+
+
+def assert_release_environment(version, component="all"):
+    workflow, ref = release_signing_source(version, component)
     if (os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("GITHUB_REPOSITORY") != REPOSITORY
-            or not re.fullmatch(r"v1\.[0-9]+\.[0-9]+", version)
-            or os.environ.get("GITHUB_REF") != f"refs/tags/{version}"):
-        raise ValueError("Publication requires this repository's protected v1.x.y release-tag workflow; local push is forbidden")
+            or os.environ.get("GITHUB_REF") != ref
+            or (component != "all" and os.environ.get("GITHUB_WORKFLOW_REF") != f"{REPOSITORY}/{workflow}@{ref}")):
+        raise ValueError("Publication requires this repository's matching protected tagged release workflow")
     rules = json.loads(run(["gh", "api", f"repos/{REPOSITORY}/environments/{ENVIRONMENT}"], capture=True))
     if not any(rule.get("type") == "required_reviewers" and rule.get("reviewers") for rule in rules.get("protection_rules", [])):
         raise ValueError(f"Configure required reviewers on environment {ENVIRONMENT}; unprotected/auto-created environments cannot publish")
@@ -409,7 +426,7 @@ def anonymous_registry():
         yield {**os.environ, "DOCKER_CONFIG": folder}
 
 
-def verify_image(reference, version=None, policy=None):
+def verify_image(reference, version=None, policy=None, *, component="all"):
     if not isinstance(reference, str) or "@" not in reference:
         raise ValueError("Signature verification requires an immutable image reference")
     digest = reference.rsplit("@", 1)[1]
@@ -425,7 +442,11 @@ def verify_image(reference, version=None, policy=None):
     tool = json.loads(run(["cosign", "version", "--json"], capture=True))
     if tool.get("gitVersion") != "v" + lock_data()["tools"]["cosign"]:
         raise ValueError("Use the Cosign version pinned in versions.lock.json")
-    identity = IDENTITY_RE if version is None else "^" + re.escape(f"https://github.com/{REPOSITORY}/{WORKFLOW}@refs/tags/{version}") + "$"
+    if version is None:
+        identity = IDENTITY_RE
+    else:
+        workflow, ref = release_signing_source(version, component)
+        identity = "^" + re.escape(f"https://github.com/{REPOSITORY}/{workflow}@{ref}") + "$"
     expected = ["--certificate-oidc-issuer", "https://token.actions.githubusercontent.com",
                 "--certificate-identity-regexp", identity]
     with anonymous_registry() as env:
@@ -500,15 +521,15 @@ def preflight_remote_tags(images):
 def publish(args, lock):
     directory = evidence(args)
     manifest = load_manifest(directory)
-    assert_release_environment(manifest["version"])
+    assert_release_environment(manifest["version"], args.component)
     revision, _, dirty = git_state()
     if manifest["dirtySource"] or dirty or manifest["revision"] != revision:
         raise ValueError("Publication requires clean, unchanged release sources")
-    if set(manifest["images"]) != set(lock["images"]):
-        raise ValueError("All three distribution images must be built before publishing")
+    if set(manifest["images"]) != set(components(args, lock)):
+        raise ValueError("The release must contain exactly the requested distribution or standalone component")
     # Validate every component before publishing any component.
     for name, image in manifest["images"].items():
-        if image.get("tag") != lock["images"][name]["distribution"]["repository"] + ":" + manifest["version"]:
+        if image.get("tag") != image_tag(lock["images"][name]["distribution"]["repository"], manifest["version"], args.component):
             raise ValueError(f"{name}: unexpected publication repository or release tag")
         if set(image["platforms"]) != set(lock["distribution"]["platforms"]):
             raise ValueError(f"{name}: both supported platforms must be built and scanned")
@@ -567,9 +588,11 @@ def publish(args, lock):
         for entry in image["scans"].values():
             run(["cosign", "attest", "--yes", "--type", "spdxjson", "--predicate", str(directory / entry["sbom"]), reference])
         run(["cosign", "attest", "--yes", "--type", BUILD_TYPE, "--predicate", str(directory / image["metadata"]), reference])
-        verify_image(reference, manifest["version"], policies[name])
+        verify_image(reference, manifest["version"], policies[name], component=args.component)
         image["attestations"] = policies[name]
         image["publicationStatus"] = "verified"
+        workflow, ref = release_signing_source(manifest["version"], args.component)
+        image["signatureIdentity"] = f"https://github.com/{REPOSITORY}/{workflow}@{ref}"
         write_json(directory / "release.json", manifest)
         print(f"Published and signature/attestation verified: {reference}")
     manifest["publicationStatus"] = "verified"
