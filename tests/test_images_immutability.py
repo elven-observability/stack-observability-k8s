@@ -43,7 +43,8 @@ def release_fixture():
                 "verifiedNoticeCount": 10, "report": "licenses.json", "reportSha256": CHECKSUM}
                 for platform in platforms}
             image["govulncheck"] = {platform: {"status": "passed", "tool": "govulncheck/1.0.0",
-                "image": reference, "scannedAt": timestamp, "report": "go.json", "reportSha256": CHECKSUM}
+                "image": reference, "scannedAt": timestamp, "report": "go.json", "reportSha256": CHECKSUM,
+                "exitCode": 0, "symbolFindingCount": 0}
                 for platform in platforms}
         manifest["images"][name] = image
     return manifest, lock
@@ -86,7 +87,7 @@ class RemoteTagStateTests(unittest.TestCase):
 
 
 class PublicationImmutabilityTests(unittest.TestCase):
-    def publish_with_results(self, outcomes, component="all"):
+    def publish_with_results(self, outcomes, component="all", findings=None):
         manifest, lock = release_fixture()
         if component != "all":
             image = manifest["images"][component]
@@ -118,6 +119,7 @@ class PublicationImmutabilityTests(unittest.TestCase):
                     "assert_release_environment": lambda version, component: None,
                     "git_state": lambda: (manifest["revision"], "0", False),
                     "sha256": lambda path: CHECKSUM, "unpack_layout": lambda *args: None,
+                    "go_binary_findings": lambda *args: findings or set(),
                     "write_json": lambda *args: None, "verify_image": lambda *args, **kwargs: None,
                     "anonymous_registry": lambda: contextlib.nullcontext({}), "run": run,
                 }.items():
@@ -130,6 +132,11 @@ class PublicationImmutabilityTests(unittest.TestCase):
 
     def assert_no_push(self):
         self.assertFalse(any(event[0] == "push" for event in self.events), self.events)
+
+    def test_unsafe_govulncheck_report_blocks_registry_even_if_summary_passed(self):
+        with self.assertRaisesRegex(ValueError, "contains vulnerable symbols"):
+            self.publish_with_results([], component="collector", findings={"GO-2000-0001"})
+        self.assertEqual(self.events, [])
 
     def test_conflict_in_last_component_blocks_every_push(self):
         same = lambda tag, digest: completed(tag, stdout=digest)
@@ -163,6 +170,7 @@ class PublicationImmutabilityTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(release, "assert_release_environment"))
                 stack.enter_context(mock.patch.object(release, "git_state", return_value=(manifest["revision"], "0", False)))
                 stack.enter_context(mock.patch.object(release, "sha256", return_value=CHECKSUM))
+                stack.enter_context(mock.patch.object(release, "go_binary_findings", return_value=set()))
                 preflight = stack.enter_context(mock.patch.object(release, "preflight_remote_tags"))
                 command = stack.enter_context(mock.patch.object(release, "run"))
                 with self.assertRaisesRegex(ValueError, "publication repository or release tag"):

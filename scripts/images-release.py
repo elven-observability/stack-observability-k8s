@@ -310,6 +310,60 @@ def scan(args, lock):
         raise ValueError("Release blocked by HIGH/CRITICAL vulnerabilities: " + ", ".join(failed))
 
 
+def go_binary_findings(report, version):
+    """Read the pinned govulncheck JSON protocol, not its findings-agnostic exit code."""
+    if report.stat().st_size > 64 * 1024 * 1024:
+        raise ValueError("Govulncheck report exceeds its size limit")
+    decoder = json.JSONDecoder()
+    whitespace = re.compile(r"\s*")
+    data = report.read_text().lstrip()
+    start = 0
+    config_seen = sbom_seen = False
+    findings = set()
+    try:
+        while start < len(data):
+            record, end = decoder.raw_decode(data, start)
+            if type(record) is not dict or len(record) != 1:
+                raise ValueError("Expected exactly one Govulncheck message per JSON object")
+            name, payload = next(iter(record.items()))
+            if type(payload) is not dict or (not config_seen and name != "config"):
+                raise ValueError("Govulncheck report is missing its initial configuration")
+            if name == "config":
+                expected = {"protocol_version": "v1.0.0", "scanner_name": "govulncheck",
+                            "scanner_version": "v" + version, "scan_mode": "binary",
+                            "scan_level": "symbol", "db": "https://vuln.go.dev"}
+                if config_seen or any(payload.get(key) != value for key, value in expected.items()):
+                    raise ValueError("Unexpected Govulncheck binary-symbol scanner identity or configuration")
+                config_seen = True
+            elif name == "SBOM":
+                if (sbom_seen or not isinstance(payload.get("modules"), list) or not payload["modules"]
+                        or not isinstance(payload.get("roots"), list) or not payload["roots"]):
+                    raise ValueError("Unexpected or incomplete Govulncheck artifact inventory")
+                sbom_seen = True
+            elif name == "finding":
+                advisory, trace = payload.get("osv"), payload.get("trace")
+                if (not isinstance(advisory, str) or not advisory or not isinstance(trace, list)
+                        or len(trace) != 1 or type(trace[0]) is not dict):
+                    raise ValueError("Malformed Govulncheck binary finding")
+                frame = trace[0]
+                if any(not isinstance(frame.get(key, ""), str) for key in ("module", "package", "function")):
+                    raise ValueError("Malformed Govulncheck binary finding frame")
+                if not frame.get("module") or (frame.get("function") and not frame.get("package")):
+                    raise ValueError("Incomplete Govulncheck binary finding frame")
+                # Match govulncheck's text-mode gate for a symbol scan: a
+                # module/package advisory alone does not prove symbol presence.
+                if frame.get("function"):
+                    findings.add(advisory)
+            elif name not in ("osv", "progress"):
+                raise ValueError("Unknown Govulncheck JSON message")
+            start = whitespace.match(data, end).end()
+    except json.JSONDecodeError:
+        raise ValueError("Malformed or truncated Govulncheck JSON report") from None
+    if not config_seen or not sbom_seen:
+        raise ValueError("Incomplete Govulncheck report or missing SBOM")
+    return findings
+
+
 def govulncheck(args, lock):
     directory = evidence(args)
     manifest = load_manifest(directory)
@@ -375,6 +429,7 @@ def govulncheck(args, lock):
             result = subprocess.run(command, text=True, stdout=log, stderr=subprocess.STDOUT)
         image["govulncheck"] = {}
         image["licenseBundles"] = license_bundles
+        failed = []
         for platform in image["platforms"]:
             name = platform.replace("/", "-")
             report = directory / f"collector.{name}.govulncheck.json"
@@ -383,13 +438,28 @@ def govulncheck(args, lock):
                 continue
             shutil.copyfile(source, report)
             code = int(status.read_text().strip())
-            image["govulncheck"][platform] = {"status": "passed" if code == 0 else "failed", "exitCode": code,
+            finding_count = None
+            error = None
+            if code == 0:
+                try:
+                    finding_count = len(go_binary_findings(report, version))
+                    if finding_count:
+                        error = f"{finding_count} binary-symbol findings"
+                except (OSError, ValueError) as failure:
+                    error = str(failure)
+            else:
+                error = f"scanner exited with code {code}"
+            if error:
+                failed.append(f"{platform}: {error}")
+            image["govulncheck"][platform] = {"status": "failed" if error else "passed", "exitCode": code,
+                "symbolFindingCount": finding_count,
                 "tool": "govulncheck/" + version, "mode": "binary-symbol-analysis-not-native-execution",
                 "scannedAt": now(), "binarySha256": binary_hashes[platform], "report": report.name,
                 "reportSha256": sha256(report), "image": image_ref}
         write_json(directory / "release.json", manifest)
-        if result.returncode or len(image["govulncheck"]) != len(image["platforms"]):
-            raise ValueError("Go vulnerability analysis failed or found vulnerable symbols; inspect govulncheck reports")
+        if failed or result.returncode or len(image["govulncheck"]) != len(image["platforms"]):
+            raise ValueError("Go vulnerability analysis failed or found vulnerable symbols: "
+                             + ("; ".join(failed) if failed else "missing reports or tool failure"))
         print("govulncheck binary-symbol analysis passed for: " + ", ".join(image["platforms"]))
 
 
@@ -563,14 +633,20 @@ def publish(args, lock):
                 if image.get("sourceBuild", {}).get("localModules"):
                     verify_local_license_origins(json.loads((directory / licenses["report"]).read_text()), image)
                 go_audit = image.get("govulncheck", {}).get(platform, {})
-                if go_audit.get("status") != "passed" or go_audit.get("tool") != "govulncheck/" + lock["tools"]["govulncheck"]:
+                version = lock["tools"]["govulncheck"]
+                if (go_audit.get("status") != "passed" or go_audit.get("tool") != "govulncheck/" + version
+                        or type(go_audit.get("exitCode")) is not int or go_audit["exitCode"] != 0
+                        or type(go_audit.get("symbolFindingCount")) is not int or go_audit["symbolFindingCount"] != 0):
                     raise ValueError("Collector requires successful current govulncheck symbol analysis on both binaries")
                 if go_audit.get("image") != image["tag"] + "@" + image["digest"]:
                     raise ValueError("Collector Go audit does not identify this exact OCI image")
                 if dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(go_audit["scannedAt"]) > dt.timedelta(hours=24):
                     raise ValueError("Collector Go audit is stale; rerun before publication")
-                if sha256(directory / go_audit["report"]) != go_audit["reportSha256"]:
+                audit_report = directory / go_audit["report"]
+                if sha256(audit_report) != go_audit["reportSha256"]:
                     raise ValueError("Collector govulncheck report checksum mismatch")
+                if go_binary_findings(audit_report, version):
+                    raise ValueError("Collector govulncheck report contains vulnerable symbols")
     policies = {name: ATTESTATIONS.evidence_policy(directory, image, BUILD_TYPE,
                                                   lock["distribution"]["platforms"])
                 for name, image in manifest["images"].items()}

@@ -118,7 +118,8 @@ jobs:
             jq -e --arg source "$GITHUB_SHA" --arg arch "linux/$ELVEN_ARCH" \
               '.revision == $source and .dirtySource == false and (.images | keys) == ["collector"]
                and .images.collector.scans[$arch].status == "passed"
-               and .images.collector.govulncheck[$arch].status == "passed"' release.json
+               and .images.collector.govulncheck[$arch].status == "passed"
+               and .images.collector.govulncheck[$arch].symbolFindingCount == 0' release.json
           )
           test "$(docker version --format '{{.Server.Arch}}')" = "$ELVEN_ARCH"
           docker load --input artifacts/images/collector.oci.tar
