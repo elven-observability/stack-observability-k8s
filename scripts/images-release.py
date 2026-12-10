@@ -24,6 +24,7 @@ LOCK = ROOT / "versions.lock.json"
 REPOSITORY = "elven-observability/stack-observability-k8s"
 WORKFLOW = ".github/workflows/images.yaml"
 EBPF_WORKFLOW = ".github/workflows/ebpf-image.yaml"
+COLLECTOR_WORKFLOW = ".github/workflows/collector-image.yaml"
 ENVIRONMENT = "elven-distribution-release"
 IDENTITY_RE = r"^https://github\.com/elven-observability/stack-observability-k8s/\.github/workflows/images\.yaml@refs/tags/v1\.[0-9]+\.[0-9]+$"
 BUILD_TYPE = "https://elvenobservability.com/attestations/build/v1"
@@ -393,7 +394,8 @@ def govulncheck(args, lock):
 
 
 def image_tag(repository, version, component):
-    # Keep standalone artifacts out of the full distribution's tag namespace.
+    # eBPF uses a distinct registry suffix. The Collector-only workflow keeps
+    # the stable Collector tag consumed by the gateway; tags are immutable.
     return f"{repository}:{version}" + ("-ebpf.1" if component == "beyla" and version.startswith("v") else "")
 
 
@@ -404,6 +406,8 @@ def release_signing_source(version, component):
         return WORKFLOW, f"refs/tags/{version}"
     if component == "beyla":
         return EBPF_WORKFLOW, f"refs/tags/{version}-ebpf.1"
+    if component == "collector":
+        return COLLECTOR_WORKFLOW, f"refs/tags/{version}-collector.1"
     raise ValueError("No standalone publication is authorized for this component")
 
 

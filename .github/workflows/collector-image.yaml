@@ -1,0 +1,232 @@
+name: Elven Collector component release
+
+on:
+  push:
+    tags: ['v1.[0-9]+.[0-9]+-collector.1']
+
+permissions:
+  contents: read
+
+env:
+  KUBECONFIG: /dev/null
+  PYTHONDONTWRITEBYTECODE: '1'
+
+concurrency:
+  group: elven-collector-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-scan:
+    if: github.repository == 'elven-observability/stack-observability-k8s' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a numeric Collector tag on reviewed main
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          [[ "$GITHUB_REF" =~ ^refs/tags/(v1\.[0-9]+\.[0-9]+)-collector\.1$ ]]
+          printf 'ELVEN_COLLECTOR_VERSION=%s\n' "${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.14'
+      - uses: docker/setup-docker-action@7ec28a010822b4626af4874f9448a4b05ac6f3e5
+        with:
+          version: v29.9.2
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+      - id: builder
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+        with:
+          version: v0.38.1
+          driver-opts: image=docker.io/moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 1
+      - name: Build only Collector with immutable inputs, SBOM and provenance
+        run: |
+          set -euo pipefail
+          python3 scripts/images-ci-space.py --prepare
+          python3 scripts/images-release.py check
+          python3 scripts/images-release.py build --component collector \
+            --version "$ELVEN_COLLECTOR_VERSION" --platform linux/amd64,linux/arm64
+      - name: Scan both OCI platforms and check Go vulnerabilities and license texts from the exact artifact
+        env:
+          ELVEN_CI_BUILDER: ${{ steps.builder.outputs.name }}
+        run: |
+          set -euo pipefail
+          test -n "$ELVEN_CI_BUILDER"
+          docker buildx prune --builder "$ELVEN_CI_BUILDER" --all --force
+          (
+            cd artifacts/images
+            jq -er '.images.collector.archiveSha256 + "  collector.oci.tar"' release.json | sha256sum --check -
+          )
+          python3 scripts/images-install-trivy.py --lock versions.lock.json
+          python3 scripts/images-release.py scan --component collector
+          docker load --input artifacts/images/collector.oci.tar
+          python3 scripts/images-release.py govulncheck --component collector
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: elven-collector-oci
+          path: artifacts/images/
+          if-no-files-found: error
+          retention-days: 7
+
+  native:
+    needs: build-scan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, arch: amd64}
+          - {runner: ubuntu-24.04-arm, arch: arm64}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.14'
+      - uses: docker/setup-docker-action@7ec28a010822b4626af4874f9448a4b05ac6f3e5
+        with:
+          version: v29.9.2
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: elven-collector-oci
+          path: artifacts/images
+      - name: Install pinned synthetic test tooling
+        run: |
+          set -euo pipefail
+          python3 -m pip install --requirement requirements-test.txt
+          bash scripts/images-install-ci-tools.sh
+      - name: Check native privacy and persistent queue replay using the exact scanned image
+        env:
+          ELVEN_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          (
+            cd artifacts/images
+            jq -er '.images.collector.archiveSha256 + "  collector.oci.tar"' release.json | sha256sum --check -
+            jq -e --arg source "$GITHUB_SHA" --arg arch "linux/$ELVEN_ARCH" \
+              '.revision == $source and .dirtySource == false and (.images | keys) == ["collector"]
+               and .images.collector.scans[$arch].status == "passed"
+               and .images.collector.govulncheck[$arch].status == "passed"' release.json
+          )
+          test "$(docker version --format '{{.Server.Arch}}')" = "$ELVEN_ARCH"
+          docker load --input artifacts/images/collector.oci.tar
+          image=$(jq -er '.images.collector | .tag + "@" + .digest' artifacts/images/release.json)
+          python3 tests/privacy-runtime.py --image "$image"
+          shopt -s nullglob
+          reports=(.artifacts/privacy-*/report.json)
+          test "${#reports[@]}" -eq 1
+          jq -e --arg image "$image" --arg arch "linux/$ELVEN_ARCH" \
+            '.result == "PASS" and .image == $image and .runtime_platform == $arch
+             and .cleanup.completed == true and .customer_cluster_access == false' "${reports[0]}" >/dev/null
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: elven-collector-native-${{ matrix.arch }}
+          include-hidden-files: true
+          path: .artifacts/privacy-*/report.json
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: github.repository == 'elven-observability/stack-observability-k8s' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v1.') && endsWith(github.ref, '-collector.1')
+    needs: [build-scan, native]
+    runs-on: ubuntu-24.04
+    environment: elven-distribution-release
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Recheck required reviewers before registry login
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" =~ ^refs/tags/v1\.[0-9]+\.[0-9]+-collector\.1$ ]]
+          protected=$(gh api "repos/$GITHUB_REPOSITORY/environments/elven-distribution-release" \
+            --jq '.protection_rules | any(.type == "required_reviewers" and (.reviewers | length > 0))')
+          test "$protected" = true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: elven-collector-oci
+          path: artifacts/images
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6
+        with:
+          cosign-release: v3.1.4
+      - name: Install the checksum-locked registry client
+        run: |
+          set -euo pipefail
+          tool_dir=$(mktemp -d)
+          url=$(jq -er '.tools.crane.linuxAmd64.url' versions.lock.json)
+          sha=$(jq -er '.tools.crane.linuxAmd64.sha256' versions.lock.json)
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --retry 3 --max-time 90 "$url" --output "$tool_dir/crane.tar.gz"
+          printf '%s  %s\n' "$sha" "$tool_dir/crane.tar.gz" | sha256sum --check -
+          tar -xzf "$tool_dir/crane.tar.gz" -C "$tool_dir" crane
+          printf '%s\n' "$tool_dir" >> "$GITHUB_PATH"
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6
+        with:
+          registry: docker.io
+          username: ${{ secrets.ELVEN_DOCKERHUB_USERNAME }}
+          password: ${{ secrets.ELVEN_DOCKERHUB_TOKEN }}
+      - name: Promote only Collector and verify exact signed SBOMs and build evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/images-release.py publish --component collector
+      - name: Sign and verify the exact OCI index for the in-place gateway update
+        working-directory: artifacts/images
+        run: |
+          set -euo pipefail
+          image=$(jq -er '.images.collector | .tag + "@" + .digest' release.json)
+          issuer=https://token.actions.githubusercontent.com
+          identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/collector-image.yaml@$GITHUB_REF"
+          test "$(jq -er '.images.collector.signatureIdentity' release.json)" = "$identity"
+          crane manifest "$image" > gateway-collector-index.json
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          release = json.loads(Path("release.json").read_bytes())
+          if release.get("publicationStatus") != "verified":
+              raise SystemExit("Collector publication was not verified")
+          path = Path("gateway-collector-index.json")
+          raw = path.read_bytes()
+          for content in (raw, raw.removesuffix(b"\n")):
+              if "sha256:" + hashlib.sha256(content).hexdigest() == release["images"]["collector"]["digest"]:
+                  path.write_bytes(content)
+                  break
+          else:
+              raise SystemExit("The raw OCI index differs from the published digest")
+          PY
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          cosign sign-blob --yes --bundle gateway-collector.sigstore.json gateway-collector-index.json
+          cosign verify-blob --bundle gateway-collector.sigstore.json --certificate-identity "$identity" \
+            --certificate-oidc-issuer "$issuer" --certificate-github-workflow-sha "$GITHUB_SHA" gateway-collector-index.json
+          jq -n --arg image "$image" --arg identity "$identity" --arg signerCommit "$GITHUB_SHA" \
+            --arg bundleSha256 "$(sha256sum gateway-collector.sigstore.json | cut -d' ' -f1)" \
+            '{image:$image,identity:$identity,signingRevision:$signerCommit,bundleSha256:$bundleSha256}' > publication.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: elven-collector-publication
+          path: |
+            artifacts/images/release.json
+            artifacts/images/publication.json
+            artifacts/images/gateway-collector-index.json
+            artifacts/images/gateway-collector.sigstore.json
+          if-no-files-found: error
+          retention-days: 90

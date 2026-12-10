@@ -50,6 +50,12 @@ Para habilitar publicação real, o administrador precisa configurar:
 
 Após aprovação, o job verifica checksums de cada archive/scan/SBOM, publica os mesmos manifests OCI que passaram pelo gate, consulta novamente o digest remoto e confere blobs nas duas arquiteturas **anonimamente**, com `DOCKER_CONFIG` vazio. Assina e verifica imagem, SPDX e metadados de build; a verificação também não usa a credencial do publicador. Se push/assinatura/verificação falhar, a imagem não é promovida ao lock. Uma falha posterior ao push pode deixar um artefato **não promovido** no registry: não consumi-lo por tag. O processo não faz deploy no cliente.
 
+### Publicação isolada do Collector
+
+Para qualificar somente o Collector, use uma tag protegida `v1.x.y-collector.1` apontando para um commit aprovado de `main`. A esteira [Collector](../.github/workflows/collector-image.yaml) é separada da distribuição completa e publica somente `docker.io/elvenobservability/elven-collector:v1.x.y` após scan e ensaio OTLP/TLS com replay de fila persistente nativos em amd64 e arm64, além da aprovação no mesmo environment protegido. Reserve a versão da imagem antes de etiquetar: a tag do registry é imutável e não pode ser reaproveitada para outro digest.
+
+O artefato `elven-collector-publication` inclui o índice OCI exato (`gateway-collector-index.json`), seu bundle Sigstore (`gateway-collector.sigstore.json`), um recibo de publicação e os metadados. A identidade keyless fica restrita a `collector-image.yaml@refs/tags/v1.x.y-collector.1`. Isso **não altera os locks nem os kits publicados**. O consumidor deve qualificar e promover explicitamente o digest, com evidência própria de upgrade e rollback.
+
 ## Assinatura, identidade e promoção
 
 Verificação exige emissor `https://token.actions.githubusercontent.com` e identidade do workflow exato deste repositório:

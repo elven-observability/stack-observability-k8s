@@ -88,10 +88,11 @@ class RemoteTagStateTests(unittest.TestCase):
 class PublicationImmutabilityTests(unittest.TestCase):
     def publish_with_results(self, outcomes, component="all"):
         manifest, lock = release_fixture()
-        if component == "beyla":
-            beyla = manifest["images"]["beyla"]
-            beyla["tag"] += "-ebpf.1"
-            manifest["images"] = {"beyla": beyla}
+        if component != "all":
+            image = manifest["images"][component]
+            if component == "beyla":
+                image["tag"] += "-ebpf.1"
+            manifest["images"] = {component: image}
         self.events = []
         by_tag = {image["tag"]: image for image in manifest["images"].values()}
 
@@ -190,7 +191,14 @@ class PublicationImmutabilityTests(unittest.TestCase):
         self.assertTrue(manifest["images"]["beyla"]["signatureIdentity"].endswith(
             "/ebpf-image.yaml@refs/tags/v1.0.0-ebpf.1"))
         with self.assertRaises(ValueError):
-            release.release_signing_source("v1.0.0", "collector")
+            release.release_signing_source("v1.0.0", "alloy")
+
+    def test_standalone_collector_does_not_write_unrelated_tags(self):
+        manifest = self.publish_with_results([lambda tag, digest: missing(tag)], component="collector")
+        self.assertEqual({tag for op, tag in self.events if op in {"lookup", "push"}},
+                         {"docker.io/elvenobservability/elven-collector:v1.0.0"})
+        self.assertTrue(manifest["images"]["collector"]["signatureIdentity"].endswith(
+            "/collector-image.yaml@refs/tags/v1.0.0-collector.1"))
 
 
 if __name__ == "__main__":
