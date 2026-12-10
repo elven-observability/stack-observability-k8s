@@ -218,8 +218,10 @@ jobs:
           cosign verify-blob --bundle gateway-collector.sigstore.json --certificate-identity "$identity" \
             --certificate-oidc-issuer "$issuer" --certificate-github-workflow-sha "$GITHUB_SHA" gateway-collector-index.json
           jq -n --arg image "$image" --arg identity "$identity" --arg signerCommit "$GITHUB_SHA" \
+            --arg subjectDigest "$(jq -er '.images.collector.digest' release.json)" \
             --arg bundleSha256 "$(sha256sum gateway-collector.sigstore.json | cut -d' ' -f1)" \
-            '{image:$image,identity:$identity,signingRevision:$signerCommit,bundleSha256:$bundleSha256}' > publication.json
+            '{image:$image,identity:$identity,sourceRevision:$signerCommit,signingRevision:$signerCommit,
+              bundleSha256:$bundleSha256,attestations:{subjectDigest:$subjectDigest}}' > publication.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: elven-collector-publication

@@ -51,7 +51,8 @@ class CollectorComponentWorkflowTests(unittest.TestCase):
         self.assertTrue(any("images-release.py publish --component collector" in step.get("run", "") for step in steps))
         signer = next(step["run"] for step in steps if "cosign sign-blob" in step.get("run", ""))
         for guard in ("hashlib.sha256(content).hexdigest()", "cosign verify-blob", "--certificate-identity",
-                      "--certificate-github-workflow-sha", "bundleSha256"):
+                      "--certificate-github-workflow-sha", "bundleSha256", "sourceRevision",
+                      "attestations:{subjectDigest:"):
             self.assertIn(guard, signer)
         artifacts = next(step["with"] for step in steps if step.get("with", {}).get("name") == "elven-collector-publication")
         self.assertEqual(set(artifacts["path"].splitlines()), {
