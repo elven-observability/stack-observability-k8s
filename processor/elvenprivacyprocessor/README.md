@@ -77,7 +77,11 @@ Java/Node/Python stack frames while masking recognized sensitive substrings in
 actual pdata handlers followed by OTLP protobuf serialization and decoding.
 These tests are evidence for the processor's data boundary, not proof that a
 particular SDK exports the fields or that a compiled Collector/queue/backend
-has executed this source. In explicitly identified Redis contexts, exception
+has executed this source. In typed non-Redis exception stack fields, a
+conventional .NET method frame also ends a preceding bare credential field.
+The credential is masked without consuming the method and line number; generic
+logs and malformed quoted or compound values retain fail-closed behavior.
+In explicitly identified Redis contexts, exception
 messages/status descriptions retain only an exact leading ASCII error category
 from a finite Redis protocol allowlist, as e.g. `[REDACTED:redis:WRONGTYPE]`.
 Unknown categories, non-string values, encoded prefixes and malformed inputs

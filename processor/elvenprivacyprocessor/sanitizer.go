@@ -33,6 +33,10 @@ func isMarker(v string) bool {
 // text canonicalizes bounded encoded/structured strings before redaction. JSON
 // remains JSON, rather than regex-replacing fragments of its escaped grammar.
 func (s *sanitizer) text(input string, depth int) string {
+	return s.textValue(input, depth, false)
+}
+
+func (s *sanitizer) textValue(input string, depth int, stacktrace bool) string {
 	if isMarker(input) {
 		return input
 	}
@@ -80,7 +84,7 @@ func (s *sanitizer) text(input string, depth int) string {
 		}
 		return string(encoded)
 	}
-	return redactText(decoded)
+	return redactTextValue(decoded, stacktrace)
 }
 
 func looksLikeJSON(input string) bool {
@@ -239,6 +243,11 @@ func (s *sanitizer) valueInPlace(input pcommon.Value, depth int, key string) {
 	output.CopyTo(input)
 }
 
+func isExceptionStackTraceKey(key string) bool {
+	// Check only the stack field, never general log bodies, status, or messages.
+	return strings.Contains(strings.ToLower(key), "stack") && normalizedKey(key) == "exceptionstacktrace"
+}
+
 func (s *sanitizer) value(input, output pcommon.Value, depth int, key string) {
 	if diagnosticCountKey(key) {
 		if depth > s.config.MaxDepth || s.remaining <= 0 {
@@ -296,7 +305,7 @@ func (s *sanitizer) value(input, output pcommon.Value, depth int, key string) {
 	switch input.Type() {
 	case pcommon.ValueTypeEmpty:
 	case pcommon.ValueTypeStr:
-		output.SetStr(s.text(input.Str(), depth))
+		output.SetStr(s.textValue(input.Str(), depth, isExceptionStackTraceKey(key)))
 	case pcommon.ValueTypeInt:
 		raw := strconv.FormatInt(input.Int(), 10)
 		if cleaned := redactText(raw); cleaned != raw {
@@ -386,7 +395,7 @@ func (s *sanitizer) native(input any, depth int, key string) any {
 	case nil, bool:
 		return value
 	case string:
-		return s.text(value, depth)
+		return s.textValue(value, depth, isExceptionStackTraceKey(key))
 	case json.Number:
 		if cleaned := redactText(value.String()); cleaned != value.String() {
 			return cleaned
