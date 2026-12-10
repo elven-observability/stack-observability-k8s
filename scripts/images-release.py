@@ -416,6 +416,15 @@ def govulncheck(args, lock):
             binary_hashes[platform] = sha256(inputs / name)
         script = (f"go install golang.org/x/vuln/cmd/govulncheck@v{version} || exit 1; result=0; "
                   + "for platform in " + " ".join(names) + "; do "
+                  # A stripped Go ELF causes govulncheck to fall back to all
+                  # symbols from the advisory for an affected module. Assert
+                  # the exact shipping binary carries real text symbols.
+                  + 'if ! go tool nm "/target/$platform" > /tmp/elven-symbols || '
+                  + ' ! awk \'$3 == "go:func.*" { funcs=1 } $2 == "T" || $2 == "t" { count++; '
+                  + 'if ($3 == "main.main") main=1; if ($3 == "runtime.main") runtime=1 } '
+                  + 'END { if (!funcs || !main || !runtime || !count) exit 1; print count }\' '
+                  + '/tmp/elven-symbols > "/out/$platform.symbols"; then '
+                  + 'echo "Missing Go text symbols on $platform" >&2; result=1; continue; fi; '
                   + '/tmp/gopath/bin/govulncheck -mode=binary -json "/target/$platform" > "/out/$platform.json"; '
                   + 'status=$?; printf "%s\\n" "$status" > "/out/$platform.status"; '
                   + 'if [ "$status" -ne 0 ]; then result=1; fi; done; exit "$result"')
@@ -433,14 +442,17 @@ def govulncheck(args, lock):
         for platform in image["platforms"]:
             name = platform.replace("/", "-")
             report = directory / f"collector.{name}.govulncheck.json"
-            source, status = output / f"{name}.json", output / f"{name}.status"
-            if not source.is_file() or not status.is_file():
+            source, status, symbols = (output / f"{name}.{suffix}" for suffix in ("json", "status", "symbols"))
+            if any(not path.is_file() for path in (source, status, symbols)):
                 continue
             shutil.copyfile(source, report)
             code = int(status.read_text().strip())
+            symbol_count = int(symbols.read_text().strip())
             finding_count = None
             error = None
-            if code == 0:
+            if symbol_count <= 0:
+                error = "missing Go text symbol evidence"
+            elif code == 0:
                 try:
                     finding_count = len(go_binary_findings(report, version))
                     if finding_count:
@@ -452,7 +464,7 @@ def govulncheck(args, lock):
             if error:
                 failed.append(f"{platform}: {error}")
             image["govulncheck"][platform] = {"status": "failed" if error else "passed", "exitCode": code,
-                "symbolFindingCount": finding_count,
+                "symbolFindingCount": finding_count, "symbolTableFunctionCount": symbol_count,
                 "tool": "govulncheck/" + version, "mode": "binary-symbol-analysis-not-native-execution",
                 "scannedAt": now(), "binarySha256": binary_hashes[platform], "report": report.name,
                 "reportSha256": sha256(report), "image": image_ref}

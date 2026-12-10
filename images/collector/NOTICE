@@ -9,7 +9,10 @@ Dependency license/copyright texts and their SHA256 manifest are bundled in
 Core/Builder: https://github.com/open-telemetry/opentelemetry-collector/tree/v0.165.0
 Source: https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/v0.165.0
 Go JOSE is pinned to 4.1.6 when transitively required (CVE-2026-116587).
-golang.org/x/net is pinned to 0.62.0 for CVE-2026-78661 and CVE-2026-97045.
+golang.org/x/net is pinned to 0.64.0 (including GO-2026-7051 and GO-2026-7052).
+golang.org/x/crypto is pinned to 0.61.0 (after removal of legacy OpenPGP, GO-2026-5932).
+Prometheus discovery is unchanged. The build rejects any import of the obsolete
+AWS S3 encryption or OpenPGP packages and retains Go ELF symbols for binary audits.
 The runtime is scratch with the CA bundle from the digest-pinned official image;
 the official otelcol-contrib binary is not included in this minimal distribution.
 Upstream dependencies retain their respective licenses; consult the release SBOM.

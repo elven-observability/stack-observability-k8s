@@ -57,6 +57,27 @@ class CollectorComponentWorkflowTests(unittest.TestCase):
         self.assertNotIn("if", publication)
         self.assertEqual(publication["with"]["if-no-files-found"], "error")
 
+    def test_collector_keeps_prometheus_scraping_without_discovery_security_debt(self):
+        component = ROOT / "images" / "collector"
+        builder = yaml.safe_load((component / "builder-config.yaml").read_text())
+        self.assertIn({"gomod": "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/prometheusreceiver v0.165.0"},
+                      builder["receivers"])
+        recipe = (component / "Dockerfile").read_text()
+        self.assertNotIn("remove_all_sd", recipe)
+        self.assertIn("go list -deps .", recipe)
+        self.assertIn("-ldflags='-buildid='", recipe)
+        self.assertNotIn("-ldflags='-s", recipe)
+        for package in ("github.com/prometheus/prometheus/discovery/kubernetes",
+                        "github.com/prometheus/prometheus/discovery/file",
+                        "github.com/prometheus/prometheus/discovery/http"):
+            self.assertIn(f"grep -Fx '{package}'", recipe)
+        for package in ("github.com/aws/aws-sdk-go/service/s3/s3crypto", "golang.org/x/crypto/openpgp"):
+            self.assertIn(package, recipe)
+        locks = release.lock_data()["images"]["collector"]["sourceBuild"]["securityOverrides"]
+        for module, minimum in {"golang.org/x/net": "0.64.0", "golang.org/x/crypto": "0.61.0"}.items():
+            self.assertEqual(locks[module], minimum)
+            self.assertIn(f"{module} => {module} v{minimum}", builder["replaces"])
+
     def test_exact_first_party_pull_request_qualifies_without_publication(self):
         jobs = workflow("collector-image.yaml")["jobs"]
         build, native, publish = (jobs[name] for name in ("build-scan", "native", "publish"))
@@ -78,6 +99,7 @@ class CollectorComponentWorkflowTests(unittest.TestCase):
         acceptance = next(step for step in native["steps"] if "ELVEN_SOURCE_SHA" in step.get("env", {}))
         self.assertIn('test "$(git rev-parse HEAD)" = "$ELVEN_SOURCE_SHA"', acceptance["run"])
         self.assertIn('.revision == $source', acceptance["run"])
+        self.assertIn('.symbolTableFunctionCount | type == "number" and . > 0', acceptance["run"])
 
     def test_publish_gates_identity_and_exact_artifact_contract(self):
         publish = workflow("collector-image.yaml")["jobs"]["publish"]

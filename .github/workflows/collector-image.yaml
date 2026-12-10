@@ -164,6 +164,7 @@ jobs:
               '.revision == $source and .dirtySource == false and (.images | keys) == ["collector"]
                and .images.collector.scans[$arch].status == "passed"
                and .images.collector.govulncheck[$arch].status == "passed"
+               and (.images.collector.govulncheck[$arch].symbolTableFunctionCount | type == "number" and . > 0)
                and .images.collector.govulncheck[$arch].symbolFindingCount == 0' release.json
           )
           test "$(docker version --format '{{.Server.Arch}}')" = "$ELVEN_ARCH"

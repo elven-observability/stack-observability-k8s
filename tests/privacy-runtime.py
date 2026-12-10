@@ -985,7 +985,10 @@ def assert_corpus(decoded):
 def render_gateway(root, directory, mode):
     import yaml
     values = {"cluster": {"name": "synthetic-privacy"}, "networkPolicy": {"enabled": False},
-              "selfMonitoring": {"enabled": False}, "exportTLS": {"existingCASecret": "synthetic-export-ca"},
+              # The strict pass checks the production self-scrape contract too.
+              # Keep it out of the selective fixture's exact semantic/WAL counts.
+              "selfMonitoring": {"enabled": mode == "strict", "interval": "1s"},
+              "exportTLS": {"existingCASecret": "synthetic-export-ca"},
               "privacy": {"logBodyMode": mode, "preserveSpanLinks": True},
               "endpoints": {signal: "https://privacy-fixture:8443/v1/" + signal
                             for signal in ("logs", "traces", "metrics")}}
@@ -1311,6 +1314,19 @@ def smoke(image):
             if any(value in strict_text for value in FORBIDDEN):
                 raise AssertionError("Strict mode leaked sensitive attributes outside body")
             evidence["checks"].append({"name": "explicit strict mode", "result": "PASS", "log_cases": len(strict_records)})
+
+            def self_scraped():
+                # No OTLP producer sends these metrics: they can only come
+                # from `prometheus/self` scraping the running Collector.
+                decoded = decode(state()["accepted"][baseline:])
+                return any(metric.name.startswith("otelcol_process_")
+                           and (metric.gauge.data_points or metric.sum.data_points)
+                           for message in decoded["metrics"] for resource in message.resource_metrics
+                           for scope in resource.scope_metrics for metric in scope.metrics)
+
+            wait_for(self_scraped, "rendered Prometheus loopback scraped and exported Collector process metrics")
+            evidence["checks"].append({"name": "shipped Prometheus self-scrape exports Collector process metrics",
+                                       "result": "PASS"})
             evidence["checks_passed"] = True
         except Exception:
             for name in containers:
