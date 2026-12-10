@@ -52,7 +52,11 @@ from raw `url.path`. Default values, opaque URL fragments and unsupported
 constraints are not exported. Query strings use a small allowlist of typed
 pagination/sort values and known parameter names; private values are replaced
 and unknown keys are omitted. The same projection applies to URLs embedded
-in text. HTTP/Kafka payloads, Kafka keys/headers, and raw request metadata are
+in text. Typed HTTP URL/path fields and embedded absolute URLs also mask an
+opaque path suffix after explicit password reset, verification and other
+named recovery routes. Known static action paths and framework route
+templates remain available; ordinary product/catalog IDs are unchanged by
+this rule. HTTP/Kafka payloads, Kafka keys/headers, and raw request metadata are
 not part of that projection. Common operation/topic/partition fields remain
 separate from the payload, and exact nonnegative typed size/offset attributes
 remain integers, including large Kafka offsets.

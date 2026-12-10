@@ -305,7 +305,11 @@ func (s *sanitizer) value(input, output pcommon.Value, depth int, key string) {
 	switch input.Type() {
 	case pcommon.ValueTypeEmpty:
 	case pcommon.ValueTypeStr:
-		output.SetStr(s.textValue(input.Str(), depth, isExceptionStackTraceKey(key)))
+		raw := input.Str()
+		if len(raw) <= s.config.MaxStringBytes && isHTTPURLField(key) {
+			raw = redactTypedAuthURL(raw)
+		}
+		output.SetStr(s.textValue(raw, depth, isExceptionStackTraceKey(key)))
 	case pcommon.ValueTypeInt:
 		raw := strconv.FormatInt(input.Int(), 10)
 		if cleaned := redactText(raw); cleaned != raw {
@@ -395,6 +399,9 @@ func (s *sanitizer) native(input any, depth int, key string) any {
 	case nil, bool:
 		return value
 	case string:
+		if len(value) <= s.config.MaxStringBytes && isHTTPURLField(key) {
+			value = redactTypedAuthURL(value)
+		}
 		return s.textValue(value, depth, isExceptionStackTraceKey(key))
 	case json.Number:
 		if cleaned := redactText(value.String()); cleaned != value.String() {

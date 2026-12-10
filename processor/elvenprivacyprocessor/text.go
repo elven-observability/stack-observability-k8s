@@ -270,6 +270,7 @@ func sanitizeURL(input string) string {
 	// userinfo after later bounded decoding and can hide an otherwise safe
 	// host and route on the next pass.
 	u.User = nil
+	maskAuthURLPath(u)
 	if u.RawQuery != "" {
 		// An arbitrary query key may itself hold data, so never echo unknown
 		// names. Consume malformed query strings without exposing a suffix.

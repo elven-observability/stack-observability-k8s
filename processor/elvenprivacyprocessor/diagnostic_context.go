@@ -37,6 +37,11 @@ func safeHTTPRoute(route string) string {
 	if redactNumbers(normalized) != normalized {
 		return unsafeHTTPRoute
 	}
+	segments := strings.Split(normalized, "/")
+	if i := authCredentialSuffix(segments); i >= 0 &&
+		!strings.HasPrefix(segments[i], "{") && !strings.HasPrefix(segments[i], ":") {
+		return unsafeHTTPRoute
+	}
 	return route
 }
 
