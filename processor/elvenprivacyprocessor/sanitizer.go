@@ -23,7 +23,7 @@ type sanitizer struct {
 
 func isMarker(v string) bool {
 	switch v {
-	case mask, "[REDACTED:limit]", "[REDACTED:json]", "[REDACTED:sql]", "[REDACTED:bytes]", "[REDACTED:encoding]", "[REDACTED:redis]":
+	case mask, "[REDACTED:limit]", "[REDACTED:json]", "[REDACTED:sql]", "[REDACTED:bytes]", "[REDACTED:encoding]", "[REDACTED:redis]", unsafeHTTPRoute, unsafeURLQuery:
 		return true
 	default:
 		return isRedisDiagnosticMarker(v)
@@ -240,6 +240,21 @@ func (s *sanitizer) valueInPlace(input pcommon.Value, depth int, key string) {
 }
 
 func (s *sanitizer) value(input, output pcommon.Value, depth int, key string) {
+	if diagnosticCountKey(key) {
+		if depth > s.config.MaxDepth || s.remaining <= 0 {
+			output.SetStr("[REDACTED:limit]")
+			return
+		}
+		s.remaining--
+		if input.Type() == pcommon.ValueTypeInt && input.Int() >= 0 {
+			output.SetInt(input.Int())
+		} else if input.Type() == pcommon.ValueTypeStr && isMarker(input.Str()) {
+			output.SetStr(input.Str())
+		} else {
+			output.SetStr(mask)
+		}
+		return
+	}
 	if isURLQueryKey(key) {
 		if depth > s.config.MaxDepth || s.remaining <= 0 {
 			output.SetStr("[REDACTED:limit]")
@@ -262,6 +277,14 @@ func (s *sanitizer) value(input, output pcommon.Value, depth int, key string) {
 		return
 	}
 	s.remaining--
+	if isHTTPRouteKey(key) {
+		if input.Type() != pcommon.ValueTypeStr || len(input.Str()) > s.config.MaxStringBytes {
+			output.SetStr(unsafeHTTPRoute)
+		} else {
+			output.SetStr(safeHTTPRoute(input.Str()))
+		}
+		return
+	}
 	if isSQLKey(key) {
 		if input.Type() != pcommon.ValueTypeStr {
 			output.SetStr("[REDACTED:sql]")
@@ -315,6 +338,21 @@ func (s *sanitizer) value(input, output pcommon.Value, depth int, key string) {
 }
 
 func (s *sanitizer) native(input any, depth int, key string) any {
+	if diagnosticCountKey(key) {
+		if depth > s.config.MaxDepth || s.remaining <= 0 {
+			return "[REDACTED:limit]"
+		}
+		s.remaining--
+		if value, ok := input.(json.Number); ok {
+			if number, err := value.Int64(); err == nil && number >= 0 {
+				return value
+			}
+		}
+		if value, ok := input.(string); ok && isMarker(value) {
+			return value
+		}
+		return mask
+	}
 	if isURLQueryKey(key) {
 		if depth > s.config.MaxDepth || s.remaining <= 0 {
 			return "[REDACTED:limit]"
@@ -332,6 +370,12 @@ func (s *sanitizer) native(input any, depth int, key string) any {
 		return "[REDACTED:limit]"
 	}
 	s.remaining--
+	if isHTTPRouteKey(key) {
+		if value, ok := input.(string); ok && len(value) <= s.config.MaxStringBytes {
+			return safeHTTPRoute(value)
+		}
+		return unsafeHTTPRoute
+	}
 	if isSQLKey(key) {
 		if value, ok := input.(string); ok {
 			return s.sql(value)

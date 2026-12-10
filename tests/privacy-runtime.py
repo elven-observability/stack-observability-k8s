@@ -38,6 +38,8 @@ SPAN_ID = bytes.fromhex("0123456789abcdef")
 PARENT_ID = bytes.fromhex("deadbeef12345678")
 LINK_TRACE_ID = bytes.fromhex("ffeeddccbbaa99887766554433221100")
 LINK_SPAN_ID = bytes.fromhex("fedcba9876543210")
+KAFKA_SPAN_ID = bytes.fromhex("a1b2c3d4e5f67890")
+HTTP_ROUTE = "/api/v{version:apiVersion}/checkout/{orderId:guid?}"
 REDIS_PRIVATE = {
     "key": "account:at/client.go:42:ELVEN_REDIS_KEY_PRIVATE",
     "value": "ELVEN_REDIS_VALUE_PRIVATE",
@@ -64,6 +66,9 @@ FORBIDDEN = [
     "operational@example.invalid",
     "ESCAPED_PASSWORD_PRIVATE_SUFFIX",
     "SYNTHETIC_URL_PRIVATE", "URL_PRIVATE_SUFFIX",
+    "ELVEN_URL_OPAQUE_QUERY_KEY_PRIVATE", "ELVEN_URL_PASSWORD_PRIVATE", "ELVEN_URL_FRAGMENT_PRIVATE",
+    "ELVEN_HTTP_BODY_PRIVATE", "ELVEN_KAFKA_KEY_PRIVATE", "ELVEN_KAFKA_LEGACY_KEY_PRIVATE", "ELVEN_KAFKA_BODY_PRIVATE",
+    "ELVEN_KAFKA_HEADER_PRIVATE",
     "PUNCTUATION_SECRET_PRIVATE", "COMPOUND_SECRET_PRIVATE",
     "exemplar@example.invalid", "987654321", "wal@example.invalid", "wal-token-secret",
 ]
@@ -318,7 +323,7 @@ def corpus():
         "escaped-password": r'authentication failed password="prefix\"ESCAPED_PASSWORD_PRIVATE_SUFFIX" status=200',
         "adjacent-numbers": "identifier checks 529.982.247-25 123.456.789-09 cards "
                             "4111 1111 1111 1111 5555 5555 5555 4444 status=200",
-        "encoded-relative-url": "request /orders?customer=SYNTHETIC_URL_PRIVATE%20URL_PRIVATE_SUFFIX&id=123 "
+        "encoded-relative-url": "request /orders?customer=SYNTHETIC_URL_PRIVATE%20URL_PRIVATE_SUFFIX&page=%32 "
                                 "completed status=200",
         "punctuation-secret": "authentication punctuation password=abc,PUNCTUATION_SECRET_PRIVATE status=200",
         "compound-secret": 'request compound payload={"safe":"one","other":"COMPOUND_SECRET_PRIVATE"} status=200',
@@ -345,14 +350,18 @@ def corpus():
     shared(resource_spans.resource, scope_spans.scope)
     span = scope_spans.spans.add()
     span.trace_id, span.span_id, span.parent_span_id = TRACE_ID, SPAN_ID, PARENT_ID
-    span.name = "checkout trace@example.invalid"
+    span.name = "POST"
     span.start_time_unix_nano, span.end_time_unix_nano = now, now + 17_000_000
     span.kind = 2
     span.status.code = 2
     span.status.message = "upstream timeout email=status@example.invalid status=504"
     attributes(span.attributes, {"db.system": "postgresql", "db.operation.name": "SELECT",
         "db.query.text": "SELECT id, total FROM orders WHERE email='dbuser@example.invalid' AND total=42 /* sql-comment-secret */",
-        "db.query.parameters": {"1": "parameter-secret", "2": 123456789}})
+        "db.query.parameters": {"1": "parameter-secret", "2": 123456789},
+        "http.route": HTTP_ROUTE, "http.request.method": "POST", "http.response.status_code": 502,
+        "http.response.body.content": "ELVEN_HTTP_BODY_PRIVATE", "http.response.body.size": 413,
+        "url.full": "https://alice:ELVEN_URL_PASSWORD_PRIVATE@routing.example.invalid/orders"
+                    "?page=%32&sort=DESC&ELVEN_URL_OPAQUE_QUERY_KEY_PRIVATE=hidden#ELVEN_URL_FRAGMENT_PRIVATE"})
     event = span.events.add()
     event.name, event.time_unix_nano = "retry event event@example.invalid", now
     attributes(event.attributes, {"exception.message": "worker failed for eventattr@example.invalid"})
@@ -361,9 +370,18 @@ def corpus():
     attributes(link.attributes, {"user.email": "link@example.invalid", "accessToken": "link-token-secret"})
     malformed = scope_spans.spans.add()
     malformed.trace_id, malformed.span_id = TRACE_ID, bytes.fromhex("1122334455667788")
-    malformed.name = "malformed SQL diagnostic"
+    malformed.name = "malformed SQL diagnostic trace@example.invalid"
     malformed.start_time_unix_nano, malformed.end_time_unix_nano = now, now + 1_000_000
     attributes(malformed.attributes, {"db.system": "postgresql", "db.statement": "SELECT 'malformed-sql-secret"})
+    kafka = scope_spans.spans.add()
+    kafka.trace_id, kafka.span_id, kafka.parent_span_id = TRACE_ID, KAFKA_SPAN_ID, SPAN_ID
+    kafka.name, kafka.kind = "publish checkout.commands", 4
+    kafka.start_time_unix_nano, kafka.end_time_unix_nano = now, now + 1_000_000
+    attributes(kafka.attributes, {"messaging.system": "kafka", "messaging.destination.name": "checkout.commands",
+        "messaging.operation.name": "publish", "messaging.destination.partition.id": "3", "kafka.offset": 52998224725,
+        "kafka.message.key": "ELVEN_KAFKA_KEY_PRIVATE", "messaging.kafka.message_key": "ELVEN_KAFKA_LEGACY_KEY_PRIVATE",
+        "messaging.message.body.content": "ELVEN_KAFKA_BODY_PRIVATE", "messaging.message.body.size": 321,
+        "kafka.message.headers": {"opaque": "ELVEN_KAFKA_HEADER_PRIVATE"}})
 
     metrics = ExportMetricsServiceRequest()
     resource_metrics = metrics.resource_metrics.add()
@@ -903,7 +921,7 @@ def assert_corpus(decoded):
             or "[REDACTED" not in adjacent_numbers):
         raise AssertionError("Adjacent CPF/PAN values lost masking or adjacent operational fields")
     relative_url = by_case["encoded-relative-url"].body.string_value
-    if "/orders?" not in relative_url or "completed" not in relative_url or "status=200" not in relative_url:
+    if "/orders?page=2" not in relative_url or "completed" not in relative_url or "status=200" not in relative_url:
         raise AssertionError("Encoded relative URL sanitization lost path or adjacent operational fields")
     for case, prefix in (("punctuation-secret", "authentication punctuation"),
                          ("compound-secret", "request compound")):
@@ -917,10 +935,27 @@ def assert_corpus(decoded):
     spans = [span for payload in decoded["traces"] for resource in payload.resource_spans
              for scope in resource.scope_spans for span in scope.spans]
     main = next(span for span in spans if span.span_id == SPAN_ID)
-    query = next(item.value.string_value for item in main.attributes if item.key == "db.query.text")
-    if not all(fragment in query for fragment in ("SELECT", "orders", "WHERE")) or "42" in query:
+    http = {item.key: item.value for item in main.attributes}
+    query = http["db.query.text"].string_value
+    if not all(fragment in query for fragment in ("SELECT", "orders", "WHERE email = ? AND total = ?")) or "42" in query:
         raise AssertionError("Supported SQL shape/literal sanitization is incorrect: " + query)
-    malformed = next(span for span in spans if span.span_id != SPAN_ID)
+    if (main.name != "POST " + HTTP_ROUTE or http["http.route"].string_value != HTTP_ROUTE
+            or http["http.request.method"].string_value != "POST"
+            or http["http.response.status_code"].int_value != 502 or http["http.response.body.size"].int_value != 413
+            or http["http.response.body.content"].string_value != "[REDACTED]"
+            or http["url.full"].string_value != "https://routing.example.invalid/orders?page=2&sort=desc"):
+        raise AssertionError("HTTP route template, typed diagnostics or selective URL projection changed")
+    kafka = next(span for span in spans if span.span_id == KAFKA_SPAN_ID)
+    message = {item.key: item.value for item in kafka.attributes}
+    if (kafka.trace_id != TRACE_ID or kafka.parent_span_id != SPAN_ID or kafka.kind != 4
+            or message["messaging.destination.name"].string_value != "checkout.commands"
+            or message["messaging.operation.name"].string_value != "publish"
+            or message["messaging.destination.partition.id"].string_value != "3"
+            or message["kafka.offset"].int_value != 52998224725 or message["messaging.message.body.size"].int_value != 321
+            or any(message[key].string_value != "[REDACTED]" for key in
+                   ("kafka.message.key", "messaging.kafka.message_key", "messaging.message.body.content", "kafka.message.headers"))):
+        raise AssertionError("Kafka metadata, correlation or payload protection changed")
+    malformed = next(span for span in spans if span.span_id not in (SPAN_ID, KAFKA_SPAN_ID))
     malformed_query = next(item.value.string_value for item in malformed.attributes if item.key == "db.statement")
     if malformed_query != "[REDACTED:sql]":
         raise AssertionError("Malformed SQL did not fail closed as one complete query")
@@ -942,7 +977,9 @@ def assert_corpus(decoded):
         raise AssertionError("Exemplar attributes were not sanitized")
     return {"log_cases": len(by_case), "spans": len(spans), "metric_points": len(points),
             "span_links_preserved": len(main.links), "known_sensitive_values_absent": True,
-            "useful_operational_text_preserved": True, "correlation_preserved": True}
+            "useful_operational_text_preserved": True, "correlation_preserved": True,
+            "optional_http_route_template_preserved": True, "query_diagnostics_projected": True,
+            "kafka_technical_metadata_without_payload": True}
 
 
 def render_gateway(root, directory, mode):
@@ -1206,7 +1243,7 @@ def smoke(image):
                 # satisfy delivery, never merely an accepted empty batch.
                 counts = semantic_items(decode(state()["accepted"]))
                 return (len(counts["logs"]) >= expected_log_cases
-                        and len(counts["traces"]) >= 2 and len(counts["metrics"]) >= 1)
+                        and len(counts["traces"]) >= 3 and len(counts["metrics"]) >= 1)
             wait_for(all_signals_arrived, "all three OTLP signals exported")
             initial = assert_corpus(decode(state()["accepted"]))
             evidence["checks"].append({"name": "selective privacy and correlation", "result": "PASS", **initial})

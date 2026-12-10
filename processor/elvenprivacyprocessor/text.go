@@ -61,6 +61,9 @@ func isSensitiveKey(key string) bool {
 		return true // An opaque/invalid encoded key must not hide a secret value.
 	}
 	k := normalizedKey(key)
+	if privatePayloadKey(k) {
+		return true
+	}
 	for _, prefix := range []string{"rediskey", "dbrediskey", "redisargument", "dbredisargument", "redisargs", "dbredisargs", "rediscommandargs", "dbrediscommandargs", "redisraw", "dbredisraw", "redisvalue", "dbredisvalue", "redisscript", "dbredisscript"} {
 		if strings.HasPrefix(k, prefix) {
 			return true
@@ -259,28 +262,21 @@ func sanitizeURL(input string) string {
 	if err != nil {
 		return "[REDACTED:url]"
 	}
-	if u.User != nil {
-		u.User = url.User(textMask)
-	}
+	// Discard userinfo completely. A bracketed placeholder is not valid
+	// userinfo after later bounded decoding and can hide an otherwise safe
+	// host and route on the next pass.
+	u.User = nil
 	if u.RawQuery != "" {
-		values, queryErr := url.ParseQuery(u.RawQuery)
-		if queryErr != nil {
-			u.RawQuery = "redacted=" + url.QueryEscape(textMask)
-		} else {
-			clean := url.Values{}
-			for key, vals := range values {
-				key = emailPattern.ReplaceAllString(key, textMask)
-				key = jwtPattern.ReplaceAllString(key, textMask)
-				for range vals {
-					clean.Add(key, textMask)
-				}
-			}
-			u.RawQuery = clean.Encode()
+		// An arbitrary query key may itself hold data, so never echo unknown
+		// names. Consume malformed query strings without exposing a suffix.
+		u.RawQuery = safeURLQuery(u.RawQuery)
+		if u.RawQuery == unsafeURLQuery {
+			u.RawQuery = ""
 		}
 	}
-	if u.Fragment != "" {
-		u.Fragment = textMask
-	}
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
 	return u.String()
 }
 
