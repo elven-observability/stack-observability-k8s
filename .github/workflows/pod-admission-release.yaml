@@ -75,14 +75,24 @@ jobs:
         working-directory: ${{ runner.temp }}/elven-pod-admission
         run: |
           set -euo pipefail
+          layout=$(mktemp -d)
+          python3 - "$GITHUB_WORKSPACE" "$layout" <<'PY'
+          import pathlib, runpy, sys
+          src, layout = sys.argv[1:]
+          artifact = pathlib.Path.cwd()
+          digest = (artifact / "digest").read_text().strip()
+          runpy.run_path(str(pathlib.Path(src) / "scripts/images-release.py"))["unpack_layout"](
+              artifact / "admission.oci.tar", layout, digest)
+          PY
           for arch in amd64 arm64; do
-            trivy image --input admission.oci.tar --platform "linux/$arch" \
+            trivy image --input "$layout" --platform "linux/$arch" --config /dev/null --ignorefile /dev/null \
               --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --timeout 4m \
               --format json --output "scan-$arch.json"
-            trivy image --input admission.oci.tar --platform "linux/$arch" \
+            trivy image --input "$layout" --platform "linux/$arch" --config /dev/null --ignorefile /dev/null \
               --format spdx-json --output "sbom-$arch.json"
           done
-          sha256sum admission.oci.tar build.json binaries.sha256 digest revision version scan-*.json sbom-*.json > SHA256SUMS
+          trivy version --format json > scanner.json
+          sha256sum admission.oci.tar build.json binaries.sha256 digest revision version scanner.json scan-*.json sbom-*.json > SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: elven-pod-admission-scanned
@@ -133,9 +143,13 @@ jobs:
           test "$(sed -n '1p' "$here/revision")" = "$GITHUB_SHA"
           test "$(sed -n '1p' "$here/version")" = "$version"
           python3 - "$here" <<'PY'
-          import json, pathlib, runpy, sys
+          import datetime as dt, json, pathlib, runpy, sys
           artifact = pathlib.Path(sys.argv[1])
           digest = (artifact / "digest").read_text().strip()
+          database = json.loads((artifact / "scanner.json").read_text())["VulnerabilityDB"]
+          updated = dt.datetime.fromisoformat(database["UpdatedAt"].replace("Z", "+00:00"))
+          if dt.datetime.now(dt.timezone.utc) - updated > dt.timedelta(hours=48):
+              raise SystemExit("Vulnerability database must be fresh at publication")
           for arch in ("amd64", "arm64"):
               report = json.loads((artifact / f"scan-{arch}.json").read_text())
               if any(row.get("Vulnerabilities") for row in report.get("Results", [])):
