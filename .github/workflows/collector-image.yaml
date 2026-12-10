@@ -81,6 +81,10 @@ jobs:
           python3 scripts/images-release.py check
           python3 scripts/images-release.py build --component collector \
             --version "$ELVEN_COLLECTOR_VERSION" --platform linux/amd64,linux/arm64
+      # The installer exposes its verified binary through GITHUB_PATH, which
+      # only takes effect after this step completes.
+      - name: Install the checksum-locked Trivy release
+        run: python3 scripts/images-install-trivy.py --lock versions.lock.json
       - name: Scan both OCI platforms and check Go vulnerabilities and license texts from the exact artifact
         env:
           ELVEN_CI_BUILDER: ${{ steps.builder.outputs.name }}
@@ -92,10 +96,21 @@ jobs:
             cd artifacts/images
             jq -er '.images.collector.archiveSha256 + "  collector.oci.tar"' release.json | sha256sum --check -
           )
-          python3 scripts/images-install-trivy.py --lock versions.lock.json
+          command -v trivy
           python3 scripts/images-release.py scan --component collector
           docker load --input artifacts/images/collector.oci.tar
           python3 scripts/images-release.py govulncheck --component collector
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure()
+        with:
+          name: elven-collector-scan-diagnostics
+          path: |
+            artifacts/images/release.json
+            artifacts/images/collector.*.vulnerabilities.json
+            artifacts/images/collector.*.govulncheck.json
+            artifacts/images/govulncheck-tool.log
+          if-no-files-found: warn
+          retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: elven-collector-oci

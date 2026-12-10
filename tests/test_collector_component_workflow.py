@@ -41,6 +41,22 @@ class CollectorComponentWorkflowTests(unittest.TestCase):
         self.assertIn("tests/privacy-runtime.py --image", json.dumps(native))
         self.assertIn("sha256sum --check -", json.dumps(native))
 
+    def test_scanner_path_is_installed_in_prior_step_and_failure_reports_stay_diagnostic(self):
+        steps = workflow("collector-image.yaml")["jobs"]["build-scan"]["steps"]
+        installer = [i for i, step in enumerate(steps) if "images-install-trivy.py" in step.get("run", "")]
+        scan = [i for i, step in enumerate(steps) if "images-release.py scan --component collector" in step.get("run", "")]
+        self.assertEqual((len(installer), len(scan)), (1, 1))
+        self.assertLess(installer[0], scan[0])
+        self.assertIn("command -v trivy", steps[scan[0]]["run"])
+        diagnostics = next(step for step in steps if step.get("with", {}).get("name") == "elven-collector-scan-diagnostics")
+        self.assertEqual(diagnostics["if"], "failure()")
+        self.assertIn("artifacts/images/collector.*.vulnerabilities.json", diagnostics["with"]["path"])
+        self.assertIn("artifacts/images/collector.*.govulncheck.json", diagnostics["with"]["path"])
+        self.assertNotIn(".oci.tar", diagnostics["with"]["path"])
+        publication = next(step for step in steps if step.get("with", {}).get("name") == "elven-collector-oci")
+        self.assertNotIn("if", publication)
+        self.assertEqual(publication["with"]["if-no-files-found"], "error")
+
     def test_exact_first_party_pull_request_qualifies_without_publication(self):
         jobs = workflow("collector-image.yaml")["jobs"]
         build, native, publish = (jobs[name] for name in ("build-scan", "native", "publish"))
