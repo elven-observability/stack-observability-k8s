@@ -234,6 +234,19 @@ func (s *sanitizer) valueInPlace(input pcommon.Value, depth int, key string) {
 }
 
 func (s *sanitizer) value(input, output pcommon.Value, depth int, key string) {
+	if isURLQueryKey(key) {
+		if depth > s.config.MaxDepth || s.remaining <= 0 {
+			output.SetStr("[REDACTED:limit]")
+			return
+		}
+		s.remaining--
+		if input.Type() != pcommon.ValueTypeStr || len(input.Str()) > s.config.MaxStringBytes {
+			output.SetStr(unsafeURLQuery)
+		} else {
+			output.SetStr(safeURLQuery(input.Str()))
+		}
+		return
+	}
 	if isSensitiveKey(key) {
 		output.SetStr(mask)
 		return
@@ -296,6 +309,16 @@ func (s *sanitizer) value(input, output pcommon.Value, depth int, key string) {
 }
 
 func (s *sanitizer) native(input any, depth int, key string) any {
+	if isURLQueryKey(key) {
+		if depth > s.config.MaxDepth || s.remaining <= 0 {
+			return "[REDACTED:limit]"
+		}
+		s.remaining--
+		if value, ok := input.(string); ok && len(value) <= s.config.MaxStringBytes {
+			return safeURLQuery(value)
+		}
+		return unsafeURLQuery
+	}
 	if isSensitiveKey(key) {
 		return mask
 	}
