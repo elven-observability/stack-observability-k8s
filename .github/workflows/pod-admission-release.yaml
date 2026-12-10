@@ -1,0 +1,213 @@
+name: Elven pod admission supply chain
+
+on:
+  pull_request:
+    paths: [images/pod-admission/**, .github/workflows/pod-admission-release.yaml]
+  push:
+    tags: ['v1.*-admission.1']
+
+permissions:
+  contents: read
+
+env:
+  KUBECONFIG: /dev/null
+  GOTOOLCHAIN: local
+  IMAGE_REPOSITORY: docker.io/elvenobservability/elven-pod-admission
+
+concurrency:
+  group: elven-pod-admission-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'elven-observability/stack-observability-k8s'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+        with:
+          version: v0.38.1
+          driver-opts: image=docker.io/moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.14'
+      - name: Pin admission source and build the exact Linux binaries
+        working-directory: images/pod-admission
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            [[ "$GITHUB_REF" =~ ^refs/tags/(v1\.[0-9]+\.[0-9]+)-admission\.1$ ]]
+            version="${BASH_REMATCH[1]}"
+            git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          else
+            version="pr-${GITHUB_SHA:0:12}"
+          fi
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race ./...
+          for arch in amd64 arm64; do
+            install -d -m 0755 "bin/$arch"
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -buildvcs=false -o "bin/$arch/elven-admission" .
+          done
+          output="$RUNNER_TEMP/elven-pod-admission"
+          install -d -m 0700 "$output"
+          sha256sum bin/amd64/elven-admission bin/arm64/elven-admission > "$output/binaries.sha256"
+          printf '%s\n' "$version" > "$output/version"
+          printf '%s\n' "$GITHUB_SHA" > "$output/revision"
+          export SOURCE_DATE_EPOCH=0 BUILDX_METADATA_PROVENANCE=max
+          scanner=$(jq -er '.tools.sbomScanner | select(test("^docker\\.io/[a-z0-9/_-]+@sha256:[0-9a-f]{64}$"))' "$GITHUB_WORKSPACE/versions.lock.json")
+          docker buildx build --platform linux/amd64,linux/arm64 --network=none \
+            --provenance=mode=max --attest "type=sbom,generator=$scanner" --tag "$IMAGE_REPOSITORY:$version" \
+            --metadata-file "$output/build.json" \
+            --output "type=oci,dest=$output/admission.oci.tar,rewrite-timestamp=true" .
+          jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$output/build.json" > "$output/digest"
+      - name: Install the pinned Trivy scanner
+        run: python3 scripts/images-install-trivy.py --lock versions.lock.json
+      - name: Scan each exact OCI platform before publishing
+        working-directory: ${{ runner.temp }}/elven-pod-admission
+        run: |
+          set -euo pipefail
+          layout=$(mktemp -d)
+          python3 - "$GITHUB_WORKSPACE" "$layout" <<'PY'
+          import pathlib, runpy, sys
+          src, layout = sys.argv[1:]
+          artifact = pathlib.Path.cwd()
+          digest = (artifact / "digest").read_text().strip()
+          runpy.run_path(str(pathlib.Path(src) / "scripts/images-release.py"))["unpack_layout"](
+              artifact / "admission.oci.tar", layout, digest)
+          PY
+          for arch in amd64 arm64; do
+            trivy image --input "$layout" --platform "linux/$arch" --config /dev/null --ignorefile /dev/null \
+              --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --timeout 4m \
+              --format json --output "scan-$arch.json"
+            trivy image --input "$layout" --platform "linux/$arch" --config /dev/null --ignorefile /dev/null \
+              --format spdx-json --output "sbom-$arch.json"
+          done
+          trivy version --format json > scanner.json
+          sha256sum admission.oci.tar build.json binaries.sha256 digest revision version scanner.json scan-*.json sbom-*.json > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: elven-pod-admission-scanned
+          path: ${{ runner.temp }}/elven-pod-admission
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v1.') && endsWith(github.ref, '-admission.1')
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: elven-distribution-release
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: elven-pod-admission-scanned
+          path: ${{ runner.temp }}/elven-pod-admission
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.14'
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6
+        with:
+          cosign-release: v3.1.4
+      - name: Install checksum-pinned Crane
+        run: |
+          set -euo pipefail
+          tools=$(mktemp -d)
+          url=$(jq -er '.tools.crane.linuxAmd64.url' versions.lock.json)
+          sha=$(jq -er '.tools.crane.linuxAmd64.sha256' versions.lock.json)
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-time 90 "$url" -o "$tools/crane.tgz"
+          printf '%s  %s\n' "$sha" "$tools/crane.tgz" | sha256sum --check -
+          tar -xzf "$tools/crane.tgz" -C "$tools" crane
+          printf '%s\n' "$tools" >> "$GITHUB_PATH"
+      - name: Validate scope, artifact checksums and the immutable OCI layout before registry login
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" =~ ^refs/tags/(v1\.[0-9]+\.[0-9]+)-admission\.1$ ]]
+          version="${BASH_REMATCH[1]}"
+          here="$RUNNER_TEMP/elven-pod-admission"
+          (cd "$here" && sha256sum -c SHA256SUMS)
+          test "$(sed -n '1p' "$here/revision")" = "$GITHUB_SHA"
+          test "$(sed -n '1p' "$here/version")" = "$version"
+          python3 - "$here" <<'PY'
+          import datetime as dt, json, pathlib, runpy, sys
+          artifact = pathlib.Path(sys.argv[1])
+          digest = (artifact / "digest").read_text().strip()
+          database = json.loads((artifact / "scanner.json").read_text())["VulnerabilityDB"]
+          updated = dt.datetime.fromisoformat(database["UpdatedAt"].replace("Z", "+00:00"))
+          if dt.datetime.now(dt.timezone.utc) - updated > dt.timedelta(hours=48):
+              raise SystemExit("Vulnerability database must be fresh at publication")
+          for arch in ("amd64", "arm64"):
+              report = json.loads((artifact / f"scan-{arch}.json").read_text())
+              if any(row.get("Vulnerabilities") for row in report.get("Results", [])):
+                  raise SystemExit("Vulnerability gate failed")
+          layout = artifact / "layout"
+          layout.mkdir()
+          runpy.run_path("scripts/images-release.py")["unpack_layout"](artifact / "admission.oci.tar", layout, digest)
+          PY
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6
+        with:
+          registry: docker.io
+          username: ${{ secrets.ELVEN_DOCKERHUB_USERNAME }}
+          password: ${{ secrets.ELVEN_DOCKERHUB_TOKEN }}
+      - name: Publish only the scanned digest and verify Elven signatures and attestations
+        working-directory: ${{ runner.temp }}/elven-pod-admission
+        run: |
+          set -euo pipefail
+          version=$(sed -n '1p' version)
+          digest=$(sed -n '1p' digest)
+          tag="$IMAGE_REPOSITORY:$version"
+          sha="$IMAGE_REPOSITORY@$digest"
+          if remote=$(crane digest "$tag" 2> registry-error); then
+            test "$remote" = "$digest"
+          else
+            grep -Eqi 'MANIFEST_UNKNOWN|NAME_UNKNOWN' registry-error
+            crane push --index layout "$tag"
+          fi
+          test "$(crane digest "$tag")" = "$digest"
+          anonymous=$(mktemp -d)
+          for arch in amd64 arm64; do
+            DOCKER_CONFIG="$anonymous" crane validate --platform "linux/$arch" --remote "$sha"
+          done
+          cosign sign --yes "$sha"
+          issuer=https://token.actions.githubusercontent.com
+          identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/pod-admission-release.yaml@$GITHUB_REF"
+          common=(--certificate-identity "$identity" --certificate-oidc-issuer "$issuer" --certificate-github-workflow-sha "$GITHUB_SHA")
+          cosign verify "${common[@]}" "$sha" > signature-verification.json
+          for arch in amd64 arm64; do
+            cosign attest --yes --type spdxjson --predicate "sbom-$arch.json" "$sha"
+          done
+          cosign attest --yes --type https://elvenobservability.com/attestations/build/v1 --predicate build.json "$sha"
+          cosign verify-attestation "${common[@]}" --type spdxjson "$sha" > sbom-verification.jsonl
+          cosign verify-attestation "${common[@]}" --type https://elvenobservability.com/attestations/build/v1 "$sha" > build-verification.jsonl
+          crane manifest "$sha" > admission-index.json
+          printf '%s  %s\n' "${digest#sha256:}" admission-index.json | sha256sum --check -
+          cosign sign-blob --yes --bundle admission.sigstore.json admission-index.json
+          cosign verify-blob "${common[@]}" --bundle admission.sigstore.json admission-index.json
+          jq -n --arg image "$tag@$digest" --arg identity "$identity" --arg signerCommit "$GITHUB_SHA" \
+            --arg bundleSha256 "$(sha256sum admission.sigstore.json | cut -d' ' -f1)" \
+            '{image:$image,identity:$identity,signingRevision:$signerCommit,bundleSha256:$bundleSha256}' > release.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: elven-pod-admission-publication
+          path: |
+            ${{ runner.temp }}/elven-pod-admission/admission-index.json
+            ${{ runner.temp }}/elven-pod-admission/admission.sigstore.json
+            ${{ runner.temp }}/elven-pod-admission/release.json
+            ${{ runner.temp }}/elven-pod-admission/*verification.json*
+            ${{ runner.temp }}/elven-pod-admission/binaries.sha256
+          if-no-files-found: error
+          retention-days: 30
