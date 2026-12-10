@@ -157,7 +157,13 @@ func (s *sanitizer) sql(input string) string {
 	if !ok {
 		return "[REDACTED:sql]"
 	}
-	return redactText(result)
+	// The lexer already stripped literals and comments. The free-text
+	// key/value pass would misread "cpf = ? AND ..." as a log field and
+	// swallow the SQL operator. Keep structure while still screening PII
+	// patterns that can appear in identifiers.
+	result = emailPattern.ReplaceAllString(result, textMask)
+	result = jwtPattern.ReplaceAllString(result, textMask)
+	return redactNumbers(result)
 }
 
 func (s *sanitizer) key(input string, index int) string {

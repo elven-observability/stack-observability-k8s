@@ -52,3 +52,12 @@ func TestQueryProjectionOnOTLPAndNestedLogAttributes(t *testing.T) {
 		t.Fatalf("nested log field lost its safe context")
 	}
 }
+
+func TestSQLWithSensitiveColumnNamesPreservesBooleanStructure(t *testing.T) {
+	s := sanitizer{config: *defaultConfig(), remaining: 100}
+	input := "SELECT order_id FROM orders WHERE cpf='123.456.789-09' AND card='4111111111111111' OR order_id=314159"
+	want := "SELECT order_id FROM orders WHERE cpf = ? AND card = ? OR order_id = ?"
+	if got := s.sql(input); got != want || s.sql(got) != want {
+		t.Fatalf("SQL predicates should remain intact with placeholders: %q", got)
+	}
+}
