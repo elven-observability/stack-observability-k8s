@@ -22,7 +22,9 @@ def workflow(name):
 class CollectorComponentWorkflowTests(unittest.TestCase):
     def test_isolated_tag_and_unprivileged_architecture_gates(self):
         definition = workflow("collector-image.yaml")
-        self.assertEqual(definition["on"], {"push": {"tags": ["v1.[0-9]+.[0-9]+-collector.1"]}})
+        self.assertEqual(definition["on"]["push"], {"tags": ["v1.[0-9]+.[0-9]+-collector.1"]})
+        self.assertIn("processor/elvenprivacyprocessor/**", definition["on"]["pull_request"]["paths"])
+        self.assertIn(".github/workflows/collector-image.yaml", definition["on"]["pull_request"]["paths"])
         self.assertEqual(definition["permissions"], {"contents": "read"})
         build, native = (definition["jobs"][name] for name in ("build-scan", "native"))
         for job in (build, native):
@@ -38,6 +40,28 @@ class CollectorComponentWorkflowTests(unittest.TestCase):
         self.assertIn("images-release.py govulncheck --component collector", json.dumps(build))
         self.assertIn("tests/privacy-runtime.py --image", json.dumps(native))
         self.assertIn("sha256sum --check -", json.dumps(native))
+
+    def test_exact_first_party_pull_request_qualifies_without_publication(self):
+        jobs = workflow("collector-image.yaml")["jobs"]
+        build, native, publish = (jobs[name] for name in ("build-scan", "native", "publish"))
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", build["if"])
+        self.assertIn("github.event_name == 'pull_request'", build["if"])
+        self.assertIn("github.event_name == 'push'", publish["if"])
+        self.assertIn("startsWith(github.ref, 'refs/tags/v1.')", publish["if"])
+        self.assertNotIn("pull_request", json.dumps(publish))
+        for job in (build, native):
+            checkout = next(step for step in job["steps"] if "actions/checkout@" in step.get("uses", ""))
+            self.assertEqual(checkout["with"]["ref"], "${{ github.event.pull_request.head.sha || github.sha }}")
+            self.assertEqual(checkout["with"]["persist-credentials"], "false")
+            self.assertNotIn("secrets.", json.dumps(job))
+            self.assertNotIn("id-token", json.dumps(job))
+        scope = next(step for step in build["steps"] if "ELVEN_PR_SHA" in step.get("env", {}))
+        self.assertIn('test "$(git rev-parse HEAD)" = "$ELVEN_PR_SHA"', scope["run"])
+        self.assertIn("ELVEN_COLLECTOR_VERSION=1.0.1-dev", scope["run"])
+        self.assertIn("git merge-base --is-ancestor HEAD refs/remotes/origin/main", scope["run"])
+        acceptance = next(step for step in native["steps"] if "ELVEN_SOURCE_SHA" in step.get("env", {}))
+        self.assertIn('test "$(git rev-parse HEAD)" = "$ELVEN_SOURCE_SHA"', acceptance["run"])
+        self.assertIn('.revision == $source', acceptance["run"])
 
     def test_publish_gates_identity_and_exact_artifact_contract(self):
         publish = workflow("collector-image.yaml")["jobs"]["publish"]

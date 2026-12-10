@@ -52,6 +52,8 @@ Após aprovação, o job verifica checksums de cada archive/scan/SBOM, publica o
 
 ### Publicação isolada do Collector
 
+O PR do próprio repositório que altera o Collector também executa essa esteira no SHA exato da revisão: build, scans e ensaio nativo, sem acesso ao registry de publicação e sem assinatura. O resultado do PR não substitui a prova do artefato da tag. Os gates agregados da distribuição e dos SDKs permanecem independentes e continuam bloqueando as respectivas publicações em caso de falha.
+
 Para qualificar somente o Collector, use uma tag protegida `v1.x.y-collector.1` apontando para um commit aprovado de `main`. A esteira [Collector](../.github/workflows/collector-image.yaml) é separada da distribuição completa e publica somente `docker.io/elvenobservability/elven-collector:v1.x.y` após scan e ensaio OTLP/TLS com replay de fila persistente nativos em amd64 e arm64, além da aprovação no mesmo environment protegido. Reserve a versão da imagem antes de etiquetar: a tag do registry é imutável e não pode ser reaproveitada para outro digest.
 
 O artefato `elven-collector-publication` inclui o índice OCI exato (`gateway-collector-index.json`), seu bundle Sigstore (`gateway-collector.sigstore.json`), um recibo de publicação e os metadados. A identidade keyless fica restrita a `collector-image.yaml@refs/tags/v1.x.y-collector.1`. Isso **não altera os locks nem os kits publicados**. O consumidor deve qualificar e promover explicitamente o digest, com evidência própria de upgrade e rollback.
