@@ -74,6 +74,35 @@ class EbpfWorkflowTests(unittest.TestCase):
             "artifacts/images/release.json", "artifacts/images/ebpf-index.json", "artifacts/images/ebpf.sigstore.json",
         })
 
+    def test_publisher_stages_both_native_receipts_outside_clean_checkout(self):
+        steps = self.publish["steps"]
+        download, = (i for i, step in enumerate(steps) if step.get("with", {}).get("pattern") == "elven-ebpf-native-*")
+        receipt_check, = (i for i, step in enumerate(steps) if "for arch in amd64 arm64" in step.get("run", ""))
+        login, = (i for i, step in enumerate(steps) if step.get("uses", "").startswith("docker/login-action@"))
+        self.assertLess(download, receipt_check)
+        self.assertLess(receipt_check, login)
+        receiver = steps[download]["with"]["path"]
+        self.assertEqual(receiver, "${{ runner.temp }}/elven-ebpf-native")
+        check_script = steps[receipt_check]["run"]
+        self.assertIn('"$RUNNER_TEMP/elven-ebpf-native/elven-ebpf-native-$arch/native-receipt.json"', check_script)
+        self.assertIn('test -z "$(git status --porcelain)"', check_script)
+
+        with TemporaryDirectory(prefix="elven-publisher-clean-staging-") as folder:
+            fixture = Path(folder)
+            checkout = fixture / "checkout"
+            runner_temp = fixture / "runner temp"
+            checkout.mkdir()
+            subprocess.run(["git", "init", "--quiet", str(checkout)], check=True)
+            receipts = Path(receiver.replace("${{ runner.temp }}", str(runner_temp)))
+            self.assertFalse(receipts.resolve().is_relative_to(checkout.resolve()))
+            for arch in ("amd64", "arm64"):
+                artifact = receipts / f"elven-ebpf-native-{arch}" / "native-receipt.json"
+                artifact.parent.mkdir(parents=True)
+                artifact.write_text('{"status":"passed"}\n')
+            result = subprocess.run(["git", "-C", str(checkout), "status", "--porcelain"], check=True,
+                                    text=True, capture_output=True)
+            self.assertEqual(result.stdout, "")
+
 
 class EbpfBinaryAuditTests(unittest.TestCase):
     def run_fixture(self, folder, *, wrong_arch=False, missing_report=False):
