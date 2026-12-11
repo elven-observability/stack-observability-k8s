@@ -4,7 +4,7 @@ on:
   pull_request:
     paths: ['images/**', 'processor/**', 'charts/elven-observability/**', 'tests/**', 'elven', 'scripts/validate.py', 'scripts/test-kind.py', 'scripts/images-*.py', 'scripts/images-*.sh', 'versions.lock.json', '.github/workflows/images.yaml']
   push:
-    tags: ['v1.*', '!v1.*-ebpf.*', '!v1.*-admission.*']
+    tags: ['v1.*', '!v1.*-ebpf.*', '!v1.*-admission.*', '!v1.*-collector.*']
   workflow_dispatch:
     inputs:
       candidate_run:
@@ -313,7 +313,7 @@ jobs:
 
   publish:
     # No PR, branch push or default-branch manual dispatch may publish.
-    if: startsWith(github.ref, 'refs/tags/v1.') && !contains(github.ref, '-admission.') && (github.event_name != 'workflow_dispatch' || inputs.candidate_run == '')
+    if: startsWith(github.ref, 'refs/tags/v1.') && !contains(github.ref, '-admission.') && !contains(github.ref, '-collector.') && (github.event_name != 'workflow_dispatch' || inputs.candidate_run == '')
     needs: [build-and-scan, native-arm]
     environment: elven-distribution-release
     runs-on: ubuntu-24.04
@@ -331,9 +331,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_REPOSITORY: ${{ github.repository }}
         run: |
-          gh api "repos/$RELEASE_REPOSITORY/environments/elven-distribution-release" \
-            --jq '.protection_rules | any(.type == "required_reviewers" and (.reviewers | length > 0))' \
-            | grep -qx true
+          set -euo pipefail
+          protected=$(gh api "repos/$RELEASE_REPOSITORY/environments/elven-distribution-release" \
+            --jq '.protection_rules | any(.type == "required_reviewers" and (.reviewers | length > 0))')
+          test "$protected" = true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: elven-oci-release

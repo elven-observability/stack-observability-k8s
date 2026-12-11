@@ -20,6 +20,9 @@ def module(name, file):
     return result
 
 
+CORE = module("candidate_core", "images-release.py")
+
+
 def regular(folder, name):
     if not isinstance(name, str) or Path(name).name != name or name in ("", ".", ".."):
         raise ValueError("Unsafe evidence filename")
@@ -73,12 +76,17 @@ def qualify(folder, manifest, lock, expected_inputs, *, now):
                 raise ValueError("Both exact Collector binaries need Govulncheck")
             for audit in audits.values():
                 if (audit.get("status") != "passed" or type(audit.get("exitCode")) is not int
-                        or audit["exitCode"] != 0 or audit.get("tool") != "govulncheck/" + lock["tools"]["govulncheck"]
+                        or audit["exitCode"] != 0 or type(audit.get("symbolFindingCount")) is not int
+                        or audit["symbolFindingCount"] != 0
+                        or audit.get("tool") != "govulncheck/" + lock["tools"]["govulncheck"]
                         or audit.get("image") != image["tag"] + "@" + image["digest"]):
                     raise ValueError("Exact Collector Govulncheck gate failed")
                 fresh(audit["scannedAt"], now, 24)
-                if digest(regular(folder, audit["report"])) != audit["reportSha256"]:
+                report = regular(folder, audit["report"])
+                if digest(report) != audit["reportSha256"]:
                     raise ValueError("Govulncheck checksum mismatch")
+                if CORE.go_binary_findings(report, lock["tools"]["govulncheck"]):
+                    raise ValueError("Collector Govulncheck report contains vulnerable symbols")
         result[name] = image["tag"] + "@" + image["digest"]
     return result
 
@@ -88,7 +96,7 @@ def main():
     parser.add_argument("--core-manifest", type=Path, required=True)
     parser.add_argument("--sdk-manifest", type=Path, required=True)
     args = parser.parse_args()
-    core, sdk = module("candidate_core", "images-release.py"), module("candidate_sdk", "images-instrumentation.py")
+    core, sdk = CORE, module("candidate_sdk", "images-instrumentation.py")
     now = datetime.now(timezone.utc)
     families = {}
     for name, path, lock, inputs in (

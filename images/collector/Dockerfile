@@ -1,5 +1,5 @@
-# Minimal Elven Collector: explicit upstream components, no cloud/JWT receivers.
-ARG GO_IMAGE=docker.io/library/golang:1.27.3-bookworm@sha256:d9b6a1beb9474adc2a1ce842573639b44b2a0dd49b6669f51d3821baf9ec37c9
+# Minimal Elven Collector: explicitly supported upstream components and discovery.
+ARG GO_IMAGE=docker.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
 ARG UPSTREAM_IMAGE=docker.io/otel/opentelemetry-collector-contrib:0.165.0@sha256:e40d61f10c9a617cca1ffd1be4d7e2b3a4b0f0001798ff07e58cabe82e618cea
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS build
 ARG TARGETOS
@@ -19,7 +19,15 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
     /go/bin/builder --config=/src/build.yaml --skip-compilation && \
     cp /src/LICENSE /src/_build/LICENSE && \
     cd /src/_build && go mod verify && \
-    GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o /out/elven-collector . && \
+    GOOS=${TARGETOS} GOARCH=${TARGETARCH} go list -deps . > /tmp/elven-collector-imports && \
+    grep -Fx 'github.com/prometheus/prometheus/discovery/kubernetes' /tmp/elven-collector-imports && \
+    grep -Fx 'github.com/prometheus/prometheus/discovery/file' /tmp/elven-collector-imports && \
+    grep -Fx 'github.com/prometheus/prometheus/discovery/http' /tmp/elven-collector-imports && \
+    if grep -Eq '^(github.com/aws/aws-sdk-go/service/s3/s3crypto|golang.org/x/crypto/openpgp)(/|$)' /tmp/elven-collector-imports; then \
+        echo 'Collector would link unmaintained S3 encryption or OpenPGP'; exit 1; \
+    fi && \
+    GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -buildvcs=false \
+        -ldflags='-buildid=' -o /out/elven-collector . && \
     go version -m /out/elven-collector > /out/build-info.txt && \
     cp go.mod go.sum /out/ && \
     go list -m -json all > /out/modules.json && \

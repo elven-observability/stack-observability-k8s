@@ -34,6 +34,10 @@ var (
 	sqlUpdateShape      = regexp.MustCompile(`(?is)^UPDATE[\t ]+[^;\n]+\bSET\b`)
 	sqlWithShape        = regexp.MustCompile(`(?is)^WITH[\t ]+[^;\n]+\bAS[\t ]*\(`)
 	correlationPrefix   = regexp.MustCompile(`(?i)(?:trace[_. -]?id|span[_. -]?id|request[_. -]?id|correlation[_. -]?id)[\t ]*[:=][\t ]*["']?$`)
+	// Match a .NET stack frame, not an arbitrary indented continuation.
+	// The frame must contain a method signature and may contain a file+line.
+	// Escapes, quotes, assigned values and malformed headers are not frames.
+	dotnetStackFrame = regexp.MustCompile("^(?:   |\\t)at [A-Za-z_$<][A-Za-z0-9_.$+<>|\x60\\[\\],]*\\([A-Za-z0-9_.$+<>\x60\\[\\],*&? ]*\\)(?: in [A-Za-z0-9_./\\\\: -]+:line [0-9]{1,9})?$")
 )
 
 func normalizedKey(key string) string {
@@ -61,6 +65,9 @@ func isSensitiveKey(key string) bool {
 		return true // An opaque/invalid encoded key must not hide a secret value.
 	}
 	k := normalizedKey(key)
+	if privatePayloadKey(k) {
+		return true
+	}
 	for _, prefix := range []string{"rediskey", "dbrediskey", "redisargument", "dbredisargument", "redisargs", "dbredisargs", "rediscommandargs", "dbrediscommandargs", "redisraw", "dbredisraw", "redisvalue", "dbredisvalue", "redisscript", "dbredisscript"} {
 		if strings.HasPrefix(k, prefix) {
 			return true
@@ -259,32 +266,30 @@ func sanitizeURL(input string) string {
 	if err != nil {
 		return "[REDACTED:url]"
 	}
-	if u.User != nil {
-		u.User = url.User(textMask)
-	}
+	// Discard userinfo completely. A bracketed placeholder is not valid
+	// userinfo after later bounded decoding and can hide an otherwise safe
+	// host and route on the next pass.
+	u.User = nil
+	maskAuthURLPath(u)
 	if u.RawQuery != "" {
-		values, queryErr := url.ParseQuery(u.RawQuery)
-		if queryErr != nil {
-			u.RawQuery = "redacted=" + url.QueryEscape(textMask)
-		} else {
-			clean := url.Values{}
-			for key, vals := range values {
-				key = emailPattern.ReplaceAllString(key, textMask)
-				key = jwtPattern.ReplaceAllString(key, textMask)
-				for range vals {
-					clean.Add(key, textMask)
-				}
-			}
-			u.RawQuery = clean.Encode()
+		// An arbitrary query key may itself hold data, so never echo unknown
+		// names. Consume malformed query strings without exposing a suffix.
+		u.RawQuery = safeURLQuery(u.RawQuery)
+		if u.RawQuery == unsafeURLQuery {
+			u.RawQuery = ""
 		}
 	}
-	if u.Fragment != "" {
-		u.Fragment = textMask
-	}
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
 	return u.String()
 }
 
 func redactText(input string) string {
+	return redactTextValue(input, false)
+}
+
+func redactTextValue(input string, stacktrace bool) string {
 	s, ok := decodeTextLayers(input)
 	if !ok {
 		return "[REDACTED:encoding]"
@@ -298,7 +303,11 @@ func redactText(input string) string {
 	}
 	s = urlPattern.ReplaceAllStringFunc(s, sanitizeURL)
 	s = relativeURLPattern.ReplaceAllStringFunc(s, sanitizeURL)
-	s = redactKeyValues(s)
+	var frameBoundaries []int
+	if stacktrace {
+		frameBoundaries = dotnetFrameBoundaries(s)
+	}
+	s = redactKeyValues(s, frameBoundaries)
 	s = bearerPattern.ReplaceAllStringFunc(s, func(value string) string {
 		end := strings.IndexAny(value, "\t ")
 		return value[:end] + " " + textMask
@@ -356,7 +365,7 @@ func embeddedSQL(s string) []int {
 // whole; malformed compounds fail closed through the remainder of the text.
 // URL query ranges have already been sanitized by redactText and must not be
 // reparsed as independent log fields with ambiguous URL delimiters.
-func redactKeyValues(s string) string {
+func redactKeyValues(s string, frameBoundaries []int) string {
 	var out strings.Builder
 	position := 0
 	queries := sanitizedQueryRanges(s)
@@ -391,7 +400,7 @@ func redactKeyValues(s string) string {
 			break
 		}
 		quotedKey := match[2] > 0 && (s[match[2]-1] == '"' || s[match[2]-1] == '\'')
-		end, quote := sensitiveValueEnd(s, valueStart, key, quotedKey)
+		end, quote := sensitiveValueEnd(s, valueStart, key, quotedKey, frameBoundaries)
 		if quote != 0 {
 			out.WriteByte(quote)
 		}
@@ -439,10 +448,14 @@ func opaqueHeaderKey(key string) bool {
 	}
 }
 
-func sensitiveValueEnd(s string, start int, key string, quotedKey bool) (int, byte) {
+func sensitiveValueEnd(s string, start int, key string, quotedKey bool, frameBoundaries []int) (int, byte) {
+	bare := !strings.ContainsRune("'\"{[", rune(s[start]))
 	if !quotedKey && opaqueHeaderKey(key) && s[start] != '"' && s[start] != '\'' {
 		// Raw headers can contain their own comma/semicolon-separated key=value
 		// parameters. They are not reliable boundaries of a new log field.
+		if bare {
+			return beforeNextStackFrame(frameBoundaries, start, len(s)), 0
+		}
 		return len(s), 0
 	}
 	end, quote := start, byte(0)
@@ -479,7 +492,34 @@ func sensitiveValueEnd(s string, start int, key string, quotedKey bool) (int, by
 		// "one"PRIVATE or {"one":"two"}PRIVATE is malformed, not an
 		// independent public suffix. Consume through the next clear field.
 	}
+	if bare {
+		return nextClearField(s[:beforeNextStackFrame(frameBoundaries, end, len(s))], end), quote
+	}
 	return nextClearField(s, end), quote
+}
+
+func dotnetFrameBoundaries(s string) []int {
+	offset := 0
+	var bounds []int
+	for line := range strings.SplitSeq(s, "\n") {
+		if offset != 0 && dotnetStackFrame.MatchString(strings.TrimSuffix(line, "\r")) {
+			boundary := offset - 1
+			if boundary > 0 && s[boundary-1] == '\r' {
+				boundary--
+			}
+			bounds = append(bounds, boundary)
+		}
+		offset += len(line) + 1
+	}
+	return bounds
+}
+
+func beforeNextStackFrame(boundaries []int, start, limit int) int {
+	i := sort.SearchInts(boundaries, start)
+	if i < len(boundaries) {
+		return boundaries[i]
+	}
+	return limit
 }
 
 func quotedSensitiveEnd(s string, start int) (int, bool) {

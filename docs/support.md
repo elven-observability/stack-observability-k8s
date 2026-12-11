@@ -24,6 +24,8 @@ As versões de componentes, datas de release, digests e exceções upstream são
 
 O runtime Collector entregue é uma distribuição mínima construída por OCB, com componentes selecionados e dependências pinadas/corrigidas; não oferece todo receiver/exporter/processador do pacote contrib completo. Copiar uma configuração antiga pode falhar por componente ausente ou nome canônico alterado. A validação precisa usar o binário Elven exato, incluindo os nomes `file_log`, `kubelet_stats`, `otlp_http` e o processor próprio `elven_privacy`. Imagens upstream completas não contêm esse processor e não são fallback para executar as novas configurações.
 
+No build de segurança do Collector para v1.0.2, o receiver Prometheus e seus plugins de descoberta não mudam. O build rejeita a importação dos pacotes legados de criptografia S3 e OpenPGP. Os testes nativos verificam no binário entregue a presença da tabela de símbolos Go e a exportação de métricas via `prometheus/self`.
+
 ## Evidência: o que pode ser afirmado
 
 | Nível | Evidência exigida | O que não comprova |

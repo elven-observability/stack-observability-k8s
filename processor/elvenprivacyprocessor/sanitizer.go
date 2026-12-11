@@ -23,7 +23,7 @@ type sanitizer struct {
 
 func isMarker(v string) bool {
 	switch v {
-	case mask, "[REDACTED:limit]", "[REDACTED:json]", "[REDACTED:sql]", "[REDACTED:bytes]", "[REDACTED:encoding]", "[REDACTED:redis]":
+	case mask, "[REDACTED:limit]", "[REDACTED:json]", "[REDACTED:sql]", "[REDACTED:bytes]", "[REDACTED:encoding]", "[REDACTED:redis]", unsafeHTTPRoute, unsafeURLQuery:
 		return true
 	default:
 		return isRedisDiagnosticMarker(v)
@@ -33,6 +33,10 @@ func isMarker(v string) bool {
 // text canonicalizes bounded encoded/structured strings before redaction. JSON
 // remains JSON, rather than regex-replacing fragments of its escaped grammar.
 func (s *sanitizer) text(input string, depth int) string {
+	return s.textValue(input, depth, false)
+}
+
+func (s *sanitizer) textValue(input string, depth int, stacktrace bool) string {
 	if isMarker(input) {
 		return input
 	}
@@ -80,7 +84,7 @@ func (s *sanitizer) text(input string, depth int) string {
 		}
 		return string(encoded)
 	}
-	return redactText(decoded)
+	return redactTextValue(decoded, stacktrace)
 }
 
 func looksLikeJSON(input string) bool {
@@ -157,7 +161,13 @@ func (s *sanitizer) sql(input string) string {
 	if !ok {
 		return "[REDACTED:sql]"
 	}
-	return redactText(result)
+	// The lexer already stripped literals and comments. The free-text
+	// key/value pass would misread "cpf = ? AND ..." as a log field and
+	// swallow the SQL operator. Keep structure while still screening PII
+	// patterns that can appear in identifiers.
+	result = emailPattern.ReplaceAllString(result, textMask)
+	result = jwtPattern.ReplaceAllString(result, textMask)
+	return redactNumbers(result)
 }
 
 func (s *sanitizer) key(input string, index int) string {
@@ -233,7 +243,40 @@ func (s *sanitizer) valueInPlace(input pcommon.Value, depth int, key string) {
 	output.CopyTo(input)
 }
 
+func isExceptionStackTraceKey(key string) bool {
+	// Check only the stack field, never general log bodies, status, or messages.
+	return strings.Contains(strings.ToLower(key), "stack") && normalizedKey(key) == "exceptionstacktrace"
+}
+
 func (s *sanitizer) value(input, output pcommon.Value, depth int, key string) {
+	if diagnosticCountKey(key) {
+		if depth > s.config.MaxDepth || s.remaining <= 0 {
+			output.SetStr("[REDACTED:limit]")
+			return
+		}
+		s.remaining--
+		if input.Type() == pcommon.ValueTypeInt && input.Int() >= 0 {
+			output.SetInt(input.Int())
+		} else if input.Type() == pcommon.ValueTypeStr && isMarker(input.Str()) {
+			output.SetStr(input.Str())
+		} else {
+			output.SetStr(mask)
+		}
+		return
+	}
+	if isURLQueryKey(key) {
+		if depth > s.config.MaxDepth || s.remaining <= 0 {
+			output.SetStr("[REDACTED:limit]")
+			return
+		}
+		s.remaining--
+		if input.Type() != pcommon.ValueTypeStr || len(input.Str()) > s.config.MaxStringBytes {
+			output.SetStr(unsafeURLQuery)
+		} else {
+			output.SetStr(safeURLQuery(input.Str()))
+		}
+		return
+	}
 	if isSensitiveKey(key) {
 		output.SetStr(mask)
 		return
@@ -243,6 +286,14 @@ func (s *sanitizer) value(input, output pcommon.Value, depth int, key string) {
 		return
 	}
 	s.remaining--
+	if isHTTPRouteKey(key) {
+		if input.Type() != pcommon.ValueTypeStr || len(input.Str()) > s.config.MaxStringBytes {
+			output.SetStr(unsafeHTTPRoute)
+		} else {
+			output.SetStr(safeHTTPRoute(input.Str()))
+		}
+		return
+	}
 	if isSQLKey(key) {
 		if input.Type() != pcommon.ValueTypeStr {
 			output.SetStr("[REDACTED:sql]")
@@ -254,7 +305,11 @@ func (s *sanitizer) value(input, output pcommon.Value, depth int, key string) {
 	switch input.Type() {
 	case pcommon.ValueTypeEmpty:
 	case pcommon.ValueTypeStr:
-		output.SetStr(s.text(input.Str(), depth))
+		raw := input.Str()
+		if len(raw) <= s.config.MaxStringBytes && isHTTPURLField(key) {
+			raw = redactTypedAuthURL(raw)
+		}
+		output.SetStr(s.textValue(raw, depth, isExceptionStackTraceKey(key)))
 	case pcommon.ValueTypeInt:
 		raw := strconv.FormatInt(input.Int(), 10)
 		if cleaned := redactText(raw); cleaned != raw {
@@ -296,6 +351,31 @@ func (s *sanitizer) value(input, output pcommon.Value, depth int, key string) {
 }
 
 func (s *sanitizer) native(input any, depth int, key string) any {
+	if diagnosticCountKey(key) {
+		if depth > s.config.MaxDepth || s.remaining <= 0 {
+			return "[REDACTED:limit]"
+		}
+		s.remaining--
+		if value, ok := input.(json.Number); ok {
+			if number, err := value.Int64(); err == nil && number >= 0 {
+				return value
+			}
+		}
+		if value, ok := input.(string); ok && isMarker(value) {
+			return value
+		}
+		return mask
+	}
+	if isURLQueryKey(key) {
+		if depth > s.config.MaxDepth || s.remaining <= 0 {
+			return "[REDACTED:limit]"
+		}
+		s.remaining--
+		if value, ok := input.(string); ok && len(value) <= s.config.MaxStringBytes {
+			return safeURLQuery(value)
+		}
+		return unsafeURLQuery
+	}
 	if isSensitiveKey(key) {
 		return mask
 	}
@@ -303,6 +383,12 @@ func (s *sanitizer) native(input any, depth int, key string) any {
 		return "[REDACTED:limit]"
 	}
 	s.remaining--
+	if isHTTPRouteKey(key) {
+		if value, ok := input.(string); ok && len(value) <= s.config.MaxStringBytes {
+			return safeHTTPRoute(value)
+		}
+		return unsafeHTTPRoute
+	}
 	if isSQLKey(key) {
 		if value, ok := input.(string); ok {
 			return s.sql(value)
@@ -313,7 +399,10 @@ func (s *sanitizer) native(input any, depth int, key string) any {
 	case nil, bool:
 		return value
 	case string:
-		return s.text(value, depth)
+		if len(value) <= s.config.MaxStringBytes && isHTTPURLField(key) {
+			value = redactTypedAuthURL(value)
+		}
+		return s.textValue(value, depth, isExceptionStackTraceKey(key))
 	case json.Number:
 		if cleaned := redactText(value.String()); cleaned != value.String() {
 			return cleaned

@@ -76,7 +76,16 @@ func (p *privacyProcessor) processTraces(_ context.Context, data ptrace.Traces) 
 						span.Status().SetMessage(message)
 					}
 				} else {
-					span.SetName(p.cleanText(span.Name()))
+					var safeName string
+					var isHTTPServer bool
+					if span.Kind() == ptrace.SpanKindServer {
+						safeName, isHTTPServer = httpServerSpanName(span.Name(), span.Attributes(), p.config.MaxStringBytes)
+					}
+					if isHTTPServer {
+						span.SetName(safeName)
+					} else {
+						span.SetName(p.cleanText(span.Name()))
+					}
 					span.Status().SetMessage(p.cleanText(span.Status().Message()))
 				}
 				p.cleanMap(span.Attributes())

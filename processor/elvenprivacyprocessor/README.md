@@ -46,6 +46,21 @@ Unsupported/malformed lexical forms are masked as a whole. Dialects and unquoted
 identifiers still require review; do not use the output as executable SQL or
 promise capture of every statement.
 
+The HTTP route policy preserves supported, bounded route templates as emitted
+by the framework, including optional parameters; it does not derive a route
+from raw `url.path`. Default values, opaque URL fragments and unsupported
+constraints are not exported. Query strings use a small allowlist of typed
+pagination/sort values and known parameter names; private values are replaced
+and unknown keys are omitted. The same projection applies to URLs embedded
+in text. Typed HTTP URL/path fields and embedded absolute URLs also mask an
+opaque path suffix after explicit password reset, verification and other
+named recovery routes. Known static action paths and framework route
+templates remain available; ordinary product/catalog IDs are unchanged by
+this rule. HTTP/Kafka payloads, Kafka keys/headers, and raw request metadata are
+not part of that projection. Common operation/topic/partition fields remain
+separate from the payload, and exact nonnegative typed size/offset attributes
+remain integers, including large Kafka offsets.
+
 Redis spans that identify `db.system` or `db.system.name` as `redis` use a
 different path: keep only an allowlisted command name, never SQL-parse Redis
 operands. Span names and statement/operation/summary attributes lose keys,
@@ -66,7 +81,11 @@ Java/Node/Python stack frames while masking recognized sensitive substrings in
 actual pdata handlers followed by OTLP protobuf serialization and decoding.
 These tests are evidence for the processor's data boundary, not proof that a
 particular SDK exports the fields or that a compiled Collector/queue/backend
-has executed this source. In explicitly identified Redis contexts, exception
+has executed this source. In typed non-Redis exception stack fields, a
+conventional .NET method frame also ends a preceding bare credential field.
+The credential is masked without consuming the method and line number; generic
+logs and malformed quoted or compound values retain fail-closed behavior.
+In explicitly identified Redis contexts, exception
 messages/status descriptions retain only an exact leading ASCII error category
 from a finite Redis protocol allowlist, as e.g. `[REDACTED:redis:WRONGTYPE]`.
 Unknown categories, non-string values, encoded prefixes and malformed inputs

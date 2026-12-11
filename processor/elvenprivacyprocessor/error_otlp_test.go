@@ -5,6 +5,7 @@ package elvenprivacyprocessor
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -208,4 +209,76 @@ func TestRedisErrorMessageAndStackCannotEchoUnknownKeysThroughOTLP(t *testing.T)
 	if value, _ := actual.Events().At(0).Attributes().Get("exception.type"); value.Str() != "RedisError" {
 		t.Fatal("Redis exception type lost")
 	}
+}
+
+func TestDotNetStackKeepsFrameAfterBareCredentialFieldThroughOTLP(t *testing.T) {
+	const secret = "SYNTHETIC_EXCEPTION_PASSWORD"
+	const frame = "at Program.<<Main>$>g__ProduceFailure|0_6() in /app/Program.cs:line 104"
+	const header = "System.InvalidOperationException: checkout failed password="
+	for _, attribute := range []string{"exception.stacktrace", "exception.stack_trace"} {
+		t.Run(attribute, func(t *testing.T) {
+			traces := ptrace.NewTraces()
+			span := traces.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+			event := span.Events().AppendEmpty()
+			event.SetName("exception")
+			event.Attributes().PutStr(attribute, header+secret+"\n   "+frame)
+			p := testProcessor()
+			if _, err := p.processTraces(context.Background(), traces); err != nil {
+				t.Fatal(err)
+			}
+			wire, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(traces)
+			if err != nil {
+				t.Fatal(err)
+			}
+			noPrivate(t, string(wire), secret)
+			decoded, err := (&ptrace.ProtoUnmarshaler{}).UnmarshalTraces(wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			actual := decoded.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Events().At(0)
+			value, _ := actual.Attributes().Get(attribute)
+			if want := header + mask + "\n   " + frame; value.Str() != want {
+				t.Errorf("stack diagnostic differs from masked header followed by frame: %q", value.Str())
+			}
+		})
+	}
+}
+
+func TestDotNetStackScopeDoesNotRelaxMalformedOrGenericValues(t *testing.T) {
+	const secret = "SYNTHETIC_UNLABELED_CONTINUATION"
+	const frame = "\r\n   at CheckoutFixture.ProduceFailure() in /app/Program.cs:line 104"
+	p := testProcessor()
+	for _, input := range []string{
+		"password='invalid" + frame + secret,
+		"password={\"broken\":" + frame + secret,
+		"authorization={\"broken\":" + frame + secret,
+		"password=" + secret + "\n   at arbitrary continuation",
+	} {
+		s := p.sanitizer()
+		result := s.native(input, 0, "exception.stacktrace").(string)
+		if strings.Contains(result, " at ") || !strings.Contains(result, mask) {
+			t.Errorf("malformed or non-frame suffix survived: %q", result)
+		}
+		noPrivate(t, result, secret)
+	}
+	s := p.sanitizer()
+	input := "authorization: Digest username=one, realm=" + secret + frame
+	if got := s.text(input, 0); got != "authorization: "+mask {
+		t.Errorf("a generic log changed its fail-closed behavior: %q", got)
+	}
+	s = p.sanitizer()
+	log := s.text(`{"exception.stacktrace":`+string(mustJSONString(t, input))+`}`, 0)
+	noPrivate(t, log, secret)
+	if expected := `{"exception.stacktrace":` + string(mustJSONString(t, "authorization: "+mask+frame)) + `}`; log != expected {
+		t.Errorf("a structured .NET log lost its frame: %q", log)
+	}
+}
+
+func mustJSONString(t *testing.T, input string) []byte {
+	t.Helper()
+	value, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return value
 }
