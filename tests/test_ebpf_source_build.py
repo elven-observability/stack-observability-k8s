@@ -27,15 +27,40 @@ class EbpfSourceBuildTests(unittest.TestCase):
 
     def test_go_dependency_is_patched_before_bpf_generation_and_offline_compile(self):
         recipe = (ROOT / "images/ebpf/Dockerfile").read_text()
-        patch = recipe.index("go mod edit -require=golang.org/x/net@v0.62.0")
+        lock = json.loads((ROOT / "versions.lock.json").read_text())["images"]["beyla"]["sourceBuild"]
+        patch = recipe.index("go mod edit")
         generation = recipe.index("make -C .obi-src generate")
         self.assertLess(patch, generation)
+        for module, version in lock["securityOverrides"].items():
+            self.assertIn(f"-require={module}@v{version}", recipe[patch:generation])
         self.assertIn("BPF_TARGETS=amd64,arm64", recipe)
         self.assertIn("go mod vendor && go mod verify", recipe)
         self.assertIn("GOFLAGS=-mod=mod", recipe)
         self.assertIn("GOPROXY=off", recipe)
         self.assertIn("go build -mod=vendor", recipe)
         self.assertIn("FROM scratch", recipe)
+
+    def test_shipping_binary_keeps_symbols_and_checks_effective_go_versions(self):
+        recipe = (ROOT / "images/ebpf/Dockerfile").read_text()
+        lock = json.loads((ROOT / "versions.lock.json").read_text())["images"]["beyla"]["sourceBuild"]
+        flags, = re.findall(r'-ldflags="([^"]+)"', recipe)
+        self.assertNotIn("-s", flags.split())
+        self.assertIn("-X github.com/grafana/beyla/v3/pkg/buildinfo.Version=", flags)
+        self.assertIn("-X github.com/grafana/beyla/v3/pkg/buildinfo.Revision=", flags)
+        guard, = re.findall(r"awk '([^']+)' /out/build-info.txt", recipe)
+        go = re.search(r"golang:([0-9.]+)-bookworm@", lock["goImage"])[1]
+        rows = [f"/out/beyla: go{go}"] + [
+            f"\tdep\t{module}\tv{version}" for module, version in lock["securityOverrides"].items()]
+
+        def accepted(lines):
+            return subprocess.run(["awk", guard], input="\n".join(lines) + "\n",
+                                  text=True, capture_output=True).returncode == 0
+
+        self.assertTrue(accepted(rows))
+        for index, row in enumerate(rows):
+            with self.subTest(row=row):
+                self.assertFalse(accepted(rows[:index] + rows[index + 1:]))
+        self.assertFalse(accepted(["/out/beyla: go1.27.3", *rows[1:]]))
 
     def test_java_overlay_native_libraries_and_jar_are_not_dropped(self):
         recipe = (ROOT / "images/ebpf/Dockerfile").read_text()

@@ -1,5 +1,5 @@
 # Security-patched Beyla/OBI, built by Elven from immutable upstream revisions.
-ARG GO_IMAGE=docker.io/library/golang:1.27.3-bookworm@sha256:d9b6a1beb9474adc2a1ce842573639b44b2a0dd49b6669f51d3821baf9ec37c9
+ARG GO_IMAGE=docker.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
 ARG UPSTREAM_IMAGE=docker.io/grafana/beyla:3.42.0@sha256:4d3337af66a9ce65aa11fb423f19061d0b202e5e25e5a156ea04b913e47cbf4c
 ARG GENERATOR_IMAGE=ghcr.io/open-telemetry/obi-generator:0.2.18@sha256:00da54aef610c9d8ed77757afab9c419079f17852bad0e02fe0102e5ce508be4
 ARG JAVA_BUILD_IMAGE=docker.io/library/gradle:9.6.1-jdk21-noble@sha256:8074080ea0c9d663076211abc189ba1472474d3019a0da49c4216dce3184cf85
@@ -53,10 +53,12 @@ RUN apk add --no-cache ca-certificates curl git bash make
 COPY --from=sources /src/beyla/ /src/beyla/
 WORKDIR /src/beyla
 RUN go version && \
-    go mod edit -require=golang.org/x/net@v0.62.0 \
+    go mod edit -require=golang.org/x/net@v0.64.0 \
+      -require=golang.org/x/crypto@v0.61.0 \
       -require=go.opentelemetry.io/collector/config/configgrpc@v1.71.0 \
       -require=go.opentelemetry.io/collector/config/confighttp@v1.71.0 && \
-    go mod download golang.org/x/net go.opentelemetry.io/collector/config/configgrpc go.opentelemetry.io/collector/config/confighttp && \
+    go mod download golang.org/x/net golang.org/x/crypto \
+      go.opentelemetry.io/collector/config/configgrpc go.opentelemetry.io/collector/config/confighttp && \
     make -C .obi-src generate BPF2GO=/go/bin/bpf2go BPF_TARGETS=amd64,arm64 && \
     MISE_CONFIG_ROOT=/src/beyla BPF2GO=/go/bin/bpf2go BPF_CLANG=clang BPF_TARGETS=amd64,arm64 bash .mise/tasks/generate/beyla && \
     go mod tidy && go mod vendor && go mod verify
@@ -71,16 +73,20 @@ ARG TARGETOS
 ARG TARGETARCH
 ARG VERSION=1.0.1-dev
 ARG REVISION=unreleased
+# Retain the Go symbol table for exact-binary vulnerability analysis. DWARF is not required.
 RUN --mount=type=cache,target=/root/.cache/go-build \
     go test /src/license-bundle.go /src/license-bundle_test.go && \
     go test -mod=vendor ./pkg/buildinfo ./pkg/internal/ebpf/surveywatcher && \
     GOOS=$TARGETOS GOARCH=$TARGETARCH go build -mod=vendor -trimpath -buildvcs=false \
-      -ldflags="-s -w -buildid= -X github.com/grafana/beyla/v3/pkg/buildinfo.Version=3.42.0-elven.${VERSION} -X github.com/grafana/beyla/v3/pkg/buildinfo.Revision=${REVISION}" \
+      -ldflags="-w -buildid= -X github.com/grafana/beyla/v3/pkg/buildinfo.Version=3.42.0-elven.${VERSION} -X github.com/grafana/beyla/v3/pkg/buildinfo.Revision=${REVISION}" \
       -o /out/beyla ./cmd/beyla && \
     go version -m /out/beyla > /out/build-info.txt && \
-    awk '$1=="dep" && $2=="go.opentelemetry.io/collector/config/configgrpc" {grpc=$3} \
+    awk 'NR==1 {toolchain=$2} \
+         $1=="dep" && $2=="golang.org/x/net" {net=$3} \
+         $1=="dep" && $2=="golang.org/x/crypto" {crypto=$3} \
+         $1=="dep" && $2=="go.opentelemetry.io/collector/config/configgrpc" {grpc=$3} \
          $1=="dep" && $2=="go.opentelemetry.io/collector/config/confighttp" {http=$3} \
-         END {exit !(grpc=="v1.71.0" && http=="v1.71.0")}' /out/build-info.txt && \
+         END {exit !(toolchain=="go1.27.5" && net=="v0.64.0" && crypto=="v0.61.0" && grpc=="v1.71.0" && http=="v1.71.0")}' /out/build-info.txt && \
     cp go.mod go.sum /out/ && \
     go run /src/license-bundle.go vendor /usr/local/go/LICENSE /out/licenses
 
@@ -101,7 +107,8 @@ LABEL org.opencontainers.image.title="Elven eBPF" \
       org.elvenobservability.ca-source.digest="sha256:4d3337af66a9ce65aa11fb423f19061d0b202e5e25e5a156ea04b913e47cbf4c" \
       org.elvenobservability.ebpf.source-revision="70b1a981edd77257f96025bf9f16c1cf8c6f5f7a" \
       org.elvenobservability.ebpf.obi-revision="5abaf031651c103a31dfb67b129361917efaf969" \
-      org.elvenobservability.ebpf.x-net="0.62.0" \
+      org.elvenobservability.ebpf.x-net="0.64.0" \
+      org.elvenobservability.ebpf.x-crypto="0.61.0" \
       org.elvenobservability.ebpf.otel-transport-config="1.71.0"
 COPY --from=build /out/beyla /beyla
 COPY --from=build /out/build-info.txt /out/go.mod /out/go.sum /usr/share/elven-ebpf/build/
