@@ -61,6 +61,9 @@ class EbpfSourceBuildTests(unittest.TestCase):
             with self.subTest(row=row):
                 self.assertFalse(accepted(rows[:index] + rows[index + 1:]))
         self.assertFalse(accepted(["/out/beyla: go1.27.3", *rows[1:]]))
+        advisory_module = "go.opentelemetry.io/collector/exporter/exporterhelper"
+        baseline = f"\tdep\t{advisory_module}\tv0.161.0"
+        self.assertFalse(accepted([baseline if f"\t{advisory_module}\t" in row else row for row in rows]))
 
     def test_java_overlay_native_libraries_and_jar_are_not_dropped(self):
         recipe = (ROOT / "images/ebpf/Dockerfile").read_text()

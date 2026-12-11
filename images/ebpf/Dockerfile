@@ -56,9 +56,17 @@ RUN go version && \
     go mod edit -require=golang.org/x/net@v0.64.0 \
       -require=golang.org/x/crypto@v0.61.0 \
       -require=go.opentelemetry.io/collector/config/configgrpc@v1.71.0 \
-      -require=go.opentelemetry.io/collector/config/confighttp@v1.71.0 && \
+      -require=go.opentelemetry.io/collector/config/confighttp@v1.71.0 \
+      -require=go.opentelemetry.io/collector/exporter@v1.71.0 \
+      -require=go.opentelemetry.io/collector/exporter/exporterhelper@v0.165.0 \
+      -require=go.opentelemetry.io/collector/exporter/exporterhelper/xexporterhelper@v0.165.0 \
+      -require=go.opentelemetry.io/collector/exporter/otlpexporter@v0.165.0 \
+      -require=go.opentelemetry.io/collector/exporter/otlphttpexporter@v0.165.0 && \
     go mod download golang.org/x/net golang.org/x/crypto \
-      go.opentelemetry.io/collector/config/configgrpc go.opentelemetry.io/collector/config/confighttp && \
+      go.opentelemetry.io/collector/config/configgrpc go.opentelemetry.io/collector/config/confighttp \
+      go.opentelemetry.io/collector/exporter go.opentelemetry.io/collector/exporter/exporterhelper \
+      go.opentelemetry.io/collector/exporter/exporterhelper/xexporterhelper \
+      go.opentelemetry.io/collector/exporter/otlpexporter go.opentelemetry.io/collector/exporter/otlphttpexporter && \
     make -C .obi-src generate BPF2GO=/go/bin/bpf2go BPF_TARGETS=amd64,arm64 && \
     MISE_CONFIG_ROOT=/src/beyla BPF2GO=/go/bin/bpf2go BPF_CLANG=clang BPF_TARGETS=amd64,arm64 bash .mise/tasks/generate/beyla && \
     go mod tidy && go mod vendor && go mod verify
@@ -86,7 +94,14 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
          $1=="dep" && $2=="golang.org/x/crypto" {crypto=$3} \
          $1=="dep" && $2=="go.opentelemetry.io/collector/config/configgrpc" {grpc=$3} \
          $1=="dep" && $2=="go.opentelemetry.io/collector/config/confighttp" {http=$3} \
-         END {exit !(toolchain=="go1.27.5" && net=="v0.64.0" && crypto=="v0.61.0" && grpc=="v1.71.0" && http=="v1.71.0")}' /out/build-info.txt && \
+         $1=="dep" && $2=="go.opentelemetry.io/collector/exporter" {exporter=$3} \
+         $1=="dep" && $2=="go.opentelemetry.io/collector/exporter/exporterhelper" {helper=$3} \
+         $1=="dep" && $2=="go.opentelemetry.io/collector/exporter/exporterhelper/xexporterhelper" {xhelper=$3} \
+         $1=="dep" && $2=="go.opentelemetry.io/collector/exporter/otlpexporter" {otelgrpc=$3} \
+         $1=="dep" && $2=="go.opentelemetry.io/collector/exporter/otlphttpexporter" {otelhttp=$3} \
+         END {exit !(toolchain=="go1.27.5" && net=="v0.64.0" && crypto=="v0.61.0" && \
+                     grpc=="v1.71.0" && http=="v1.71.0" && exporter=="v1.71.0" && \
+                     helper=="v0.165.0" && xhelper=="v0.165.0" && otelgrpc=="v0.165.0" && otelhttp=="v0.165.0")}' /out/build-info.txt && \
     cp go.mod go.sum /out/ && \
     go run /src/license-bundle.go vendor /usr/local/go/LICENSE /out/licenses
 
@@ -109,7 +124,8 @@ LABEL org.opencontainers.image.title="Elven eBPF" \
       org.elvenobservability.ebpf.obi-revision="5abaf031651c103a31dfb67b129361917efaf969" \
       org.elvenobservability.ebpf.x-net="0.64.0" \
       org.elvenobservability.ebpf.x-crypto="0.61.0" \
-      org.elvenobservability.ebpf.otel-transport-config="1.71.0"
+      org.elvenobservability.ebpf.otel-transport-config="1.71.0" \
+      org.elvenobservability.ebpf.otel-exporter-family="0.165.0"
 COPY --from=build /out/beyla /beyla
 COPY --from=build /out/build-info.txt /out/go.mod /out/go.sum /usr/share/elven-ebpf/build/
 COPY --from=build /out/licenses /usr/share/licenses/elven-ebpf/dependencies/

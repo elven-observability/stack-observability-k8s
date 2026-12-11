@@ -77,11 +77,16 @@
             "sha256": "069dd3c038916f31bf840422246725165c9f55821184855b9a6f9a76443278e7"
           }
         ],
-        "reason": "Build pinned Beyla/OBI with the Go 1.27.5 JSON and HTTP fixes (including GO-2026-7038), the GO-2026-7051/7052 network fixes, and the existing GHSA-vf52-ppm4-c35w transport fixes. Verify exact linked versions and retain build symbols in both binaries.",
+        "reason": "Build pinned Beyla/OBI with the Go 1.27.5 JSON and HTTP fixes (including GO-2026-7038), the GO-2026-7051/7052 network fixes, and the existing GHSA-vf52-ppm4-c35w transport fixes. Align the OTLP exporters and exporter helpers at the 0.165.0 release train to include the GO-2026-7044 fix. Verify exact linked versions and retain build symbols in both binaries.",
         "revision": "70b1a981edd77257f96025bf9f16c1cf8c6f5f7a",
         "securityOverrides": {
           "go.opentelemetry.io/collector/config/configgrpc": "1.71.0",
           "go.opentelemetry.io/collector/config/confighttp": "1.71.0",
+          "go.opentelemetry.io/collector/exporter": "1.71.0",
+          "go.opentelemetry.io/collector/exporter/exporterhelper": "0.165.0",
+          "go.opentelemetry.io/collector/exporter/exporterhelper/xexporterhelper": "0.165.0",
+          "go.opentelemetry.io/collector/exporter/otlpexporter": "0.165.0",
+          "go.opentelemetry.io/collector/exporter/otlphttpexporter": "0.165.0",
           "golang.org/x/crypto": "0.61.0",
           "golang.org/x/net": "0.64.0"
         },
