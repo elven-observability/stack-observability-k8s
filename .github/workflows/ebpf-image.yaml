@@ -1,9 +1,15 @@
 name: Elven eBPF component release
 
 on:
+  pull_request:
+    paths:
+      - '.github/workflows/ebpf-image.yaml'
+      - 'images/ebpf/**'
+      - 'images/licenses/**'
+      - 'scripts/images-*.py'
+      - 'versions.lock.json'
   push:
-    tags: ['v1.*-ebpf.1']
-  workflow_dispatch:
+    tags: ['v1.[0-9]+.[0-9]+-ebpf.1']
 
 permissions:
   contents: read
@@ -18,7 +24,10 @@ concurrency:
 
 jobs:
   build-scan:
-    if: startsWith(github.ref, 'refs/tags/') && github.repository == 'elven-observability/stack-observability-k8s'
+    if: >-
+      github.repository == 'elven-observability/stack-observability-k8s'
+      && (github.event_name == 'push'
+        || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:
@@ -26,16 +35,34 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Bind the release tag to the reviewed main branch
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Bind exact review SHA or protected eBPF tag to main
+        env:
+          ELVEN_PR_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          ELVEN_PR_REPO: ${{ github.event.pull_request.head.repo.full_name || '' }}
         run: |
+          set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          [[ "$GITHUB_REF" =~ ^refs/tags/(v1\.[0-9]+\.[0-9]+)-ebpf\.1$ ]]
-          printf 'ELVEN_EBPF_VERSION=%s\n' "${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
-          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            [[ "$ELVEN_PR_REPO" == "$GITHUB_REPOSITORY" && "$ELVEN_PR_SHA" =~ ^[a-f0-9]{40}$ ]]
+            test "$(git rev-parse HEAD)" = "$ELVEN_PR_SHA"
+            printf 'ELVEN_EBPF_VERSION=1.0.1-dev\n' >> "$GITHUB_ENV"
+          else
+            test "$GITHUB_EVENT_NAME" = push
+            [[ "$GITHUB_REF" =~ ^refs/tags/(v1\.[0-9]+\.[0-9]+)-ebpf\.1$ ]]
+            printf 'ELVEN_EBPF_VERSION=%s\n' "${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+            git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          fi
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.14'
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - uses: docker/setup-docker-action@7ec28a010822b4626af4874f9448a4b05ac6f3e5
+        with:
+          version: v29.9.2
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+      - id: builder
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
         with:
           version: v0.38.1
           driver-opts: image=docker.io/moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
@@ -44,18 +71,43 @@ jobs:
               max-parallelism = 1
       - name: Install the checksum-locked vulnerability scanner
         run: python3 scripts/images-install-trivy.py --lock versions.lock.json
-      - name: Build eBPF only, with SBOM and provenance, and scan the exact OCI bytes
+      - name: Build eBPF only with immutable inputs, SBOM and provenance
         run: |
+          set -euo pipefail
           python3 scripts/images-ci-space.py --prepare
           python3 scripts/images-release.py check
           python3 scripts/images-release.py build --component beyla --version "$ELVEN_EBPF_VERSION" --platform linux/amd64,linux/arm64
+      - name: Scan both OCI platforms and audit the shipping Go binaries
+        env:
+          ELVEN_CI_BUILDER: ${{ steps.builder.outputs.name }}
+        run: |
+          set -euo pipefail
+          test -n "$ELVEN_CI_BUILDER"
+          docker buildx prune --builder "$ELVEN_CI_BUILDER" --all --force
+          (
+            cd artifacts/images
+            jq -er '.images.beyla.archiveSha256 + "  beyla.oci.tar"' release.json | sha256sum --check -
+          )
+          command -v trivy
           python3 scripts/images-release.py scan --component beyla
+          docker load --input artifacts/images/beyla.oci.tar
+          python3 scripts/images-release.py govulncheck --component beyla
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
+        if: failure()
+        with:
+          name: elven-ebpf-scan-diagnostics
+          path: |
+            artifacts/images/release.json
+            artifacts/images/beyla.*.vulnerabilities.json
+            artifacts/images/beyla.*.govulncheck.json
+            artifacts/images/beyla.govulncheck-tool.log
+          if-no-files-found: warn
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: elven-ebpf-oci
-          path: artifacts/images
-          if-no-files-found: warn
+          path: artifacts/images/
+          if-no-files-found: error
           retention-days: 7
 
   native:
@@ -69,6 +121,10 @@ jobs:
           - {runner: ubuntu-24.04, arch: amd64}
           - {runner: ubuntu-24.04-arm, arch: arm64}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: docker/setup-docker-action@7ec28a010822b4626af4874f9448a4b05ac6f3e5
         with:
           version: v29.9.2
@@ -80,10 +136,21 @@ jobs:
       - name: Validate the actual native eBPF configuration without starting capture
         env:
           ELVEN_ARCH: ${{ matrix.arch }}
+          ELVEN_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$ELVEN_SOURCE_SHA"
           cd evidence
           jq -er '.images.beyla.archiveSha256 + "  beyla.oci.tar"' release.json | sha256sum --check -
+          jq -e --arg source "$ELVEN_SOURCE_SHA" --arg arch "linux/$ELVEN_ARCH" \
+            '.revision == $source and .dirtySource == false and (.images | keys) == ["beyla"]
+             and .images.beyla.scans[$arch].status == "passed"
+             and .images.beyla.scans[$arch].highCriticalCount == 0
+             and .images.beyla.govulncheck[$arch].status == "passed"
+             and .images.beyla.govulncheck[$arch].exitCode == 0
+             and (.images.beyla.govulncheck[$arch].symbolTableFunctionCount | type == "number" and . > 0)
+             and .images.beyla.govulncheck[$arch].symbolFindingCount == 0' release.json >/dev/null
           test "$(docker version --format '{{.Server.Arch}}')" = "$ELVEN_ARCH"
           docker load --input beyla.oci.tar
           image=$(jq -er '.images.beyla | .tag + "@" + .digest' release.json)
@@ -95,17 +162,28 @@ jobs:
             '    - k8s_namespace: isolated-ci' \
             '      k8s_deployment_name: canary' \
             '  exclude_instrument:' \
-            '    - k8s_namespace: isolated-ci' \
-            '      k8s_pod_labels: {elven.observability/source: sdk}' \
-            '    - k8s_namespace: isolated-ci' \
-            '      k8s_pod_annotations: {elven.observability/inject: dotnet}' \
+            '    - k8s_namespace: elven-system' \
+            '    - k8s_namespace: kube-system' \
+            '  exclude_otel_instrumented_services: true' \
+            '  disabled_route_harvesters: [java, nodejs, go]' \
+            'ebpf: {context_propagation: disabled}' \
             'otel_traces_export: {endpoint: "http://127.0.0.1:4318/v1/traces", protocol: http/protobuf}' > "$config"
           docker run --rm --pull=never --platform "linux/$ELVEN_ARCH" --network none \
             --read-only --cap-drop ALL --security-opt no-new-privileges:true \
             --mount "type=bind,src=$config,dst=/elven-native.yaml,readonly" \
             "$image" elven-validate-config /elven-native.yaml
+          jq -n --arg source "$ELVEN_SOURCE_SHA" --arg image "$image" --arg platform "linux/$ELVEN_ARCH" \
+            '{status:"passed",sourceRevision:$source,image:$image,platform:$platform,scope:"isolated-config-validation-no-capture"}' \
+            > native-receipt.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: elven-ebpf-native-${{ matrix.arch }}
+          path: evidence/native-receipt.json
+          if-no-files-found: error
+          retention-days: 90
 
   publish:
+    if: github.repository == 'elven-observability/stack-observability-k8s' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v1.') && endsWith(github.ref, '-ebpf.1')
     needs: [build-scan, native]
     environment: elven-distribution-release
     runs-on: ubuntu-24.04
@@ -118,10 +196,34 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Recheck exact protected eBPF scope before registry login
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" =~ ^refs/tags/v1\.[0-9]+\.[0-9]+-ebpf\.1$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          protected=$(gh api "repos/$GITHUB_REPOSITORY/environments/elven-distribution-release" \
+            --jq '.protection_rules | any(.type == "required_reviewers" and (.reviewers | length > 0))')
+          test "$protected" = true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: elven-ebpf-oci
           path: artifacts/images
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: elven-ebpf-native-*
+          path: evidence/native
+      - name: Bind both native acceptances to the release artifact before registry login
+        run: |
+          set -euo pipefail
+          image=$(jq -er '.images.beyla | .tag + "@" + .digest' artifacts/images/release.json)
+          for arch in amd64 arm64; do
+            jq -e --arg source "$GITHUB_SHA" --arg image "$image" --arg platform "linux/$arch" \
+              '.status == "passed" and .sourceRevision == $source and .image == $image
+               and .platform == $platform and .scope == "isolated-config-validation-no-capture"' \
+              "evidence/native/elven-ebpf-native-$arch/native-receipt.json" >/dev/null
+          done
       - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6
         with:
           cosign-release: v3.1.4
