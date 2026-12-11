@@ -213,7 +213,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: elven-ebpf-native-*
-          path: evidence/native
+          path: ${{ runner.temp }}/elven-ebpf-native
       - name: Bind both native acceptances to the release artifact before registry login
         run: |
           set -euo pipefail
@@ -222,8 +222,9 @@ jobs:
             jq -e --arg source "$GITHUB_SHA" --arg image "$image" --arg platform "linux/$arch" \
               '.status == "passed" and .sourceRevision == $source and .image == $image
                and .platform == $platform and .scope == "isolated-config-validation-no-capture"' \
-              "evidence/native/elven-ebpf-native-$arch/native-receipt.json" >/dev/null
+              "$RUNNER_TEMP/elven-ebpf-native/elven-ebpf-native-$arch/native-receipt.json" >/dev/null
           done
+          test -z "$(git status --porcelain)"
       - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6
         with:
           cosign-release: v3.1.4
