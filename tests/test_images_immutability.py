@@ -87,12 +87,21 @@ class RemoteTagStateTests(unittest.TestCase):
 
 
 class PublicationImmutabilityTests(unittest.TestCase):
-    def publish_with_results(self, outcomes, component="all", findings=None):
+    def publish_with_results(self, outcomes, component="all", findings=None, mutate_go_audit=lambda _audit: None):
         manifest, lock = release_fixture()
         if component != "all":
             image = manifest["images"][component]
             if component == "beyla":
                 image["tag"] += "-ebpf.1"
+                image["govulncheck"] = {platform: {"status": "passed", "tool": "govulncheck/1.0.0",
+                    "image": image["tag"] + "@" + image["digest"],
+                    "scannedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
+                    "report": "beyla." + platform.replace("/", "-") + ".govulncheck.json",
+                    "reportSha256": CHECKSUM, "exitCode": 0, "symbolFindingCount": 0,
+                    "symbolTableFunctionCount": 100, "binarySha256": CHECKSUM,
+                    "mode": "binary-symbol-analysis-not-native-execution"}
+                    for platform in image["platforms"]}
+                mutate_go_audit(image["govulncheck"])
             manifest["images"] = {component: image}
         self.events = []
         by_tag = {image["tag"]: image for image in manifest["images"].values()}
@@ -200,6 +209,23 @@ class PublicationImmutabilityTests(unittest.TestCase):
             "/ebpf-image.yaml@refs/tags/v1.0.0-ebpf.1"))
         with self.assertRaises(ValueError):
             release.release_signing_source("v1.0.0", "alloy")
+
+    def test_standalone_ebpf_requires_both_exact_unstripped_clean_binary_reports(self):
+        for mutate in (
+            lambda entry: entry.pop("linux/arm64"),
+            lambda entry: entry["linux/arm64"].update(symbolFindingCount=1),
+            lambda entry: entry["linux/arm64"].update(symbolTableFunctionCount=True),
+            lambda entry: entry["linux/arm64"].update(binarySha256="nope"),
+            lambda entry: entry["linux/arm64"].update(report="beyla.linux-amd64.govulncheck.json"),
+            lambda entry: entry["linux/arm64"].update(reportSha256="incorrect"),
+            lambda entry: entry["linux/arm64"].update(image="different OCI index"),
+        ):
+            with self.subTest(mutate=mutate), self.assertRaises(ValueError):
+                self.publish_with_results([], component="beyla", mutate_go_audit=mutate)
+            self.assertEqual(self.events, [])
+        with self.assertRaisesRegex(ValueError, "contains vulnerable symbols"):
+            self.publish_with_results([], component="beyla", findings={"GO-fixture"})
+        self.assertEqual(self.events, [])
 
     def test_standalone_collector_does_not_write_unrelated_tags(self):
         manifest = self.publish_with_results([lambda tag, digest: missing(tag)], component="collector")

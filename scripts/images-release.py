@@ -367,9 +367,15 @@ def go_binary_findings(report, version):
 def govulncheck(args, lock):
     directory = evidence(args)
     manifest = load_manifest(directory)
-    image = manifest["images"]["collector"]
+    # Historical distribution/SDK callers audit the Collector by default;
+    # the separately protected eBPF release explicitly opts into its own audit.
+    component = "collector" if args.component == "all" else args.component
+    binary = {"collector": "/elven-collector", "beyla": "/beyla"}.get(component)
+    if not binary:
+        raise ValueError("Binary vulnerability auditing is supported for Collector and Beyla")
+    image = manifest["images"][component]
     if sha256(directory / image["archive"]) != image["archiveSha256"]:
-        raise ValueError("Collector OCI changed after build")
+        raise ValueError(f"{component}: OCI changed after build")
     version = lock["tools"]["govulncheck"]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("govulncheck must be an explicit stable version")
@@ -385,33 +391,24 @@ def govulncheck(args, lock):
         for platform in image["platforms"]:
             name = platform.replace("/", "-")
             names.append(name)
-            container = run(["docker", "create", "--platform", platform, "--entrypoint", "/elven-collector", image_ref, "--version"], capture=True)
+            container = run(["docker", "create", "--pull=never", "--platform", platform,
+                             "--entrypoint", binary, image_ref, "--version"], capture=True)
             if not re.fullmatch(r"[0-9a-f]{64}", container):
                 raise ValueError("Unexpected disposable container identity")
             try:
-                run(["docker", "cp", container + ":/elven-collector", str(inputs / name)])
-                notices = inputs / (name + "-licenses")
-                run(["docker", "cp", container + ":/usr/share/licenses/elven-collector/dependencies", str(notices)])
-                inventory_path = notices / "MANIFEST.json"
-                inventory = json.loads(inventory_path.read_text())
-                modules = set()
-                for entry in inventory:
-                    module_name = (entry["Module"] + "@" + entry["Version"]).replace("/", "__").replace("\\", "__").replace(":", "_")
-                    member = (notices / module_name / entry["File"]).resolve()
-                    if not member.is_relative_to(notices.resolve()) or sha256(member) != entry["SHA256"]:
-                        raise ValueError("Collector dependency license text does not match its inventory")
-                    modules.add(entry["Module"])
-                if len(inventory) < 10 or len(modules) < 10 or "go-stdlib" not in modules:
-                    raise ValueError("Collector dependency license bundle is incomplete")
-                local_modules = verify_local_license_origins(inventory, image)
-                report = directory / f"collector.{name}.licenses.json"
-                shutil.copyfile(inventory_path, report)
-                license_bundles[platform] = {"status": "passed", "image": image_ref,
-                    "verifiedNoticeCount": len(inventory), "modulesWithNotices": len(modules),
-                    "localSourceModules": local_modules,
-                    "report": report.name, "reportSha256": sha256(report)}
+                run(["docker", "cp", f"{container}:{binary}", str(inputs / name)])
+                if component == "collector":
+                    license_bundles[platform] = audit_collector_licenses(directory, inputs, container, name,
+                                                                       image_ref, image)
             finally:
                 run(["docker", "rm", container], capture=True)
+            if component == "beyla":
+                with (inputs / name).open("rb") as executable:
+                    header = executable.read(20)
+                machine = {"linux/amd64": 62, "linux/arm64": 183}.get(platform)
+                if (header[:7] != b"\x7fELF\x02\x01\x01" or machine is None
+                        or int.from_bytes(header[18:20], "little") != machine):
+                    raise ValueError(f"beyla: extracted ELF does not match {platform}")
             (inputs / name).chmod(0o444)
             binary_hashes[platform] = sha256(inputs / name)
         script = (f"go install golang.org/x/vuln/cmd/govulncheck@v{version} || exit 1; result=0; "
@@ -433,15 +430,18 @@ def govulncheck(args, lock):
             "-e", "GOPROXY=https://proxy.golang.org", "-e", "GOSUMDB=sum.golang.org", "-e", "GOTOOLCHAIN=local",
             "-e", "GOCACHE=/tmp/cache", "-e", "GOPATH=/tmp/gopath", "-e", "GOTELEMETRY=off",
             "-e", "GOVULNDB=https://vuln.go.dev", "--mount", f"type=bind,source={inputs.resolve()},target=/target,readonly",
-            "--mount", f"type=bind,source={output.resolve()},target=/out", lock["images"]["collector"]["sourceBuild"]["goImage"], "sh", "-c", script]
-        with (directory / "govulncheck-tool.log").open("w") as log:
+            "--mount", f"type=bind,source={output.resolve()},target=/out",
+            lock["images"][component]["sourceBuild"]["goImage"], "sh", "-c", script]
+        log_name = "govulncheck-tool.log" if component == "collector" else "beyla.govulncheck-tool.log"
+        with (directory / log_name).open("w") as log:
             result = subprocess.run(command, text=True, stdout=log, stderr=subprocess.STDOUT)
         image["govulncheck"] = {}
-        image["licenseBundles"] = license_bundles
+        if component == "collector":
+            image["licenseBundles"] = license_bundles
         failed = []
         for platform in image["platforms"]:
             name = platform.replace("/", "-")
-            report = directory / f"collector.{name}.govulncheck.json"
+            report = directory / f"{component}.{name}.govulncheck.json"
             source, status, symbols = (output / f"{name}.{suffix}" for suffix in ("json", "status", "symbols"))
             if any(not path.is_file() for path in (source, status, symbols)):
                 continue
@@ -468,11 +468,35 @@ def govulncheck(args, lock):
                 "tool": "govulncheck/" + version, "mode": "binary-symbol-analysis-not-native-execution",
                 "scannedAt": now(), "binarySha256": binary_hashes[platform], "report": report.name,
                 "reportSha256": sha256(report), "image": image_ref}
+        if sha256(directory / image["archive"]) != image["archiveSha256"]:
+            raise ValueError(f"{component}: OCI changed during the binary audit; discard stale results")
         write_json(directory / "release.json", manifest)
         if failed or result.returncode or len(image["govulncheck"]) != len(image["platforms"]):
             raise ValueError("Go vulnerability analysis failed or found vulnerable symbols: "
                              + ("; ".join(failed) if failed else "missing reports or tool failure"))
         print("govulncheck binary-symbol analysis passed for: " + ", ".join(image["platforms"]))
+
+
+def audit_collector_licenses(directory, inputs, container, name, image_ref, image):
+    notices = inputs / (name + "-licenses")
+    run(["docker", "cp", container + ":/usr/share/licenses/elven-collector/dependencies", str(notices)])
+    inventory_path = notices / "MANIFEST.json"
+    inventory = json.loads(inventory_path.read_text())
+    modules = set()
+    for entry in inventory:
+        module_name = (entry["Module"] + "@" + entry["Version"]).replace("/", "__").replace("\\", "__").replace(":", "_")
+        member = (notices / module_name / entry["File"]).resolve()
+        if not member.is_relative_to(notices.resolve()) or sha256(member) != entry["SHA256"]:
+            raise ValueError("Collector dependency license text does not match its inventory")
+        modules.add(entry["Module"])
+    if len(inventory) < 10 or len(modules) < 10 or "go-stdlib" not in modules:
+        raise ValueError("Collector dependency license bundle is incomplete")
+    local_modules = verify_local_license_origins(inventory, image)
+    report = directory / f"collector.{name}.licenses.json"
+    shutil.copyfile(inventory_path, report)
+    return {"status": "passed", "image": image_ref, "verifiedNoticeCount": len(inventory),
+            "modulesWithNotices": len(modules), "localSourceModules": local_modules,
+            "report": report.name, "reportSha256": sha256(report)}
 
 
 def image_tag(repository, version, component):
@@ -644,21 +668,31 @@ def publish(args, lock):
                     raise ValueError("Collector requires a verified dependency license payload from the exact OCI image")
                 if image.get("sourceBuild", {}).get("localModules"):
                     verify_local_license_origins(json.loads((directory / licenses["report"]).read_text()), image)
+        if name == "collector" or (name == "beyla" and args.component == "beyla"):
+            for platform in image["platforms"]:
                 go_audit = image.get("govulncheck", {}).get(platform, {})
                 version = lock["tools"]["govulncheck"]
                 if (go_audit.get("status") != "passed" or go_audit.get("tool") != "govulncheck/" + version
                         or type(go_audit.get("exitCode")) is not int or go_audit["exitCode"] != 0
                         or type(go_audit.get("symbolFindingCount")) is not int or go_audit["symbolFindingCount"] != 0):
-                    raise ValueError("Collector requires successful current govulncheck symbol analysis on both binaries")
+                    raise ValueError(f"{name}: requires successful current govulncheck symbol analysis on both binaries")
+                if name == "beyla" and (type(go_audit.get("symbolTableFunctionCount")) is not int
+                        or go_audit["symbolTableFunctionCount"] <= 0
+                        or type(go_audit.get("binarySha256")) is not str
+                        or not re.fullmatch(r"[0-9a-f]{64}", go_audit.get("binarySha256", ""))
+                        or go_audit.get("mode") != "binary-symbol-analysis-not-native-execution"
+                        or go_audit.get("report") != f"beyla.{platform.replace('/', '-')}.govulncheck.json"):
+                    raise ValueError("beyla: missing exact binary and symbol table evidence")
                 if go_audit.get("image") != image["tag"] + "@" + image["digest"]:
-                    raise ValueError("Collector Go audit does not identify this exact OCI image")
-                if dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(go_audit["scannedAt"]) > dt.timedelta(hours=24):
-                    raise ValueError("Collector Go audit is stale; rerun before publication")
+                    raise ValueError(f"{name}: Go audit does not identify this exact OCI image")
+                age = dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(go_audit["scannedAt"])
+                if age > dt.timedelta(hours=24) or (name == "beyla" and age < -dt.timedelta(minutes=5)):
+                    raise ValueError(f"{name}: Go audit is stale; rerun before publication")
                 audit_report = directory / go_audit["report"]
                 if sha256(audit_report) != go_audit["reportSha256"]:
-                    raise ValueError("Collector govulncheck report checksum mismatch")
+                    raise ValueError(f"{name}: govulncheck report checksum mismatch")
                 if go_binary_findings(audit_report, version):
-                    raise ValueError("Collector govulncheck report contains vulnerable symbols")
+                    raise ValueError(f"{name}: govulncheck report contains vulnerable symbols")
     policies = {name: ATTESTATIONS.evidence_policy(directory, image, BUILD_TYPE,
                                                   lock["distribution"]["platforms"])
                 for name, image in manifest["images"].items()}
