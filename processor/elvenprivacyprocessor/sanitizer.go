@@ -278,15 +278,26 @@ func splitConsoleHTTPStatusPrefix(raw string) (prefix, message string, ok bool) 
 		return "", "", false
 	}
 	message = strings.TrimLeft(raw[5:], " \t")
+	prose := message
+	// The node can already have masked one or more leading values. Recognize
+	// the exact generic marker only as a separate token before ordinary prose.
+	// It is framing evidence, not a reason to skip re-sanitizing the message.
+	for strings.HasPrefix(prose, mask) {
+		tail := prose[len(mask):]
+		if tail == "" || (tail[0] != ' ' && tail[0] != '\t') {
+			return "", "", false
+		}
+		prose = strings.TrimLeft(tail, " \t")
+	}
 	// Only ordinary textual console messages are reclassified. Do not reinterpret
 	// array/object/string syntax or raw incomplete/encoded adjacent fragments.
-	if message == "" || !((message[0] >= 'A' && message[0] <= 'Z') ||
-		(message[0] >= 'a' && message[0] <= 'z')) {
+	if prose == "" || !((prose[0] >= 'A' && prose[0] <= 'Z') ||
+		(prose[0] >= 'a' && prose[0] <= 'z')) {
 		return "", "", false
 	}
 	// Be conservative even when a JSON atom touches an unexpected delimiter.
-	if strings.HasPrefix(message, "null") || strings.HasPrefix(message, "true") ||
-		strings.HasPrefix(message, "false") {
+	if strings.HasPrefix(prose, "null") || strings.HasPrefix(prose, "true") ||
+		strings.HasPrefix(prose, "false") {
 		return "", "", false
 	}
 	return raw[:len(raw)-len(message)], message, true

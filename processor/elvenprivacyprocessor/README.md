@@ -27,8 +27,10 @@ with regex. Bytes, malformed JSON-looking content and exceeded budgets produce
 explicit redaction markers; they never fall back to the raw payload.
 For container stdout/stderr from `/var/log/pods/`, a three-digit HTTP status
 prefix such as `[200] request completed` is kept and the message is sanitized
-as text. JSON-like suffixes, malformed structured data, and unattributed OTLP
-bodies use the previous policy.
+as text. The second pass also recognizes an exact, standalone `[REDACTED]`
+token before ordinary prose and still sanitizes the whole message. Attached
+markers, JSON-like suffixes, malformed structured data, and unattributed
+OTLP bodies use the previous policy.
 
 In free-form key/value logs, commas, semicolons and ampersands may be part of
 a credential and are not trusted as value boundaries. Quoted/compound sensitive

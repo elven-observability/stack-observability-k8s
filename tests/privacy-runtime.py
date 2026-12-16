@@ -41,8 +41,11 @@ LINK_SPAN_ID = bytes.fromhex("fedcba9876543210")
 KAFKA_SPAN_ID = bytes.fromhex("a1b2c3d4e5f67890")
 HTTP_ROUTE = "/api/v{version:apiVersion}/checkout/{orderId:guid?}"
 CONSOLE_SECRET = "ELVEN_SYNTHETIC_CONSOLE_PASSWORD"
+CONSOLE_EMAIL = "leading.console@example.invalid"
 CONSOLE_BODY = "[200] checkout accepted password=" + CONSOLE_SECRET + " latency=42ms result=approved"
 CONSOLE_EXPECTED = "[200] checkout accepted password=[REDACTED] latency=42ms result=approved"
+CONSOLE_LEADING_BODY = "[200] " + CONSOLE_EMAIL + " " + CONSOLE_BODY.split(" ", 1)[1]
+CONSOLE_LEADING_EXPECTED = "[200] [REDACTED] " + CONSOLE_EXPECTED.split(" ", 1)[1]
 REDIS_PRIVATE = {
     "key": "account:at/client.go:42:ELVEN_REDIS_KEY_PRIVATE",
     "value": "ELVEN_REDIS_VALUE_PRIVATE",
@@ -53,7 +56,7 @@ REDIS_PRIVATE = {
 }
 FORBIDDEN = [
     *REDIS_PRIVATE.values(), "ELVEN_REDIS_SCRIPT_PRIVATE",
-    CONSOLE_SECRET,
+    CONSOLE_SECRET, CONSOLE_EMAIL,
     TOKEN,
     "alice@example.invalid", "123.456.789-09", "529.982.247-25", "4111 1111 1111 1111", "5555 5555 5555 4444",
     "synthetic-log-token", "quoted synthetic password", "nested@example.invalid",
@@ -332,6 +335,7 @@ def corpus():
         "punctuation-secret": "authentication punctuation password=abc,PUNCTUATION_SECRET_PRIVATE status=200",
         "compound-secret": 'request compound payload={"safe":"one","other":"COMPOUND_SECRET_PRIVATE"} status=200',
         "console-status": CONSOLE_BODY,
+        "console-status-leading-sensitive": CONSOLE_LEADING_BODY,
         "console-status-without-cri": CONSOLE_BODY,
         "console-status-malformed-json": '[200] {"password":"' + CONSOLE_SECRET + '"',
         "malformed-json": '{"message":"broken", "password":"json-private-secret"',
@@ -349,7 +353,7 @@ def corpus():
         record.severity_number = 17
         record.severity_text = "ERROR"
         attributes(record.attributes, {"privacy.test.case": name, "http.response.status_code": 502})
-        if name in ("console-status", "console-status-malformed-json"):
+        if name in ("console-status", "console-status-leading-sensitive", "console-status-malformed-json"):
             attributes(record.attributes, {"log.iostream": "stdout",
                 "log.file.path": "/var/log/pods/synthetic-app_checkout_uid/checkout/0.log"})
         set_value(record.body, body)
@@ -911,7 +915,8 @@ def assert_corpus(decoded):
     for case in ("text", "structured", "json", "sql-text", "operational-verbs", "escaped-password", "adjacent-numbers",
                  "encoded-relative-url",
                  "punctuation-secret", "compound-secret",
-                 "console-status", "console-status-without-cri", "console-status-malformed-json",
+                 "console-status", "console-status-leading-sensitive", "console-status-without-cri",
+                 "console-status-malformed-json",
                  "malformed-json", "bytes", "oversize", "depth", "collection"):
         if case not in by_case:
             raise AssertionError("Missing synthetic log case " + case)
@@ -943,6 +948,8 @@ def assert_corpus(decoded):
         raise AssertionError("Malformed JSON did not fail closed as one complete body")
     if by_case["console-status"].body.string_value != CONSOLE_EXPECTED:
         raise AssertionError("Container console status lost safe context or precise credential masking")
+    if by_case["console-status-leading-sensitive"].body.string_value != CONSOLE_LEADING_EXPECTED:
+        raise AssertionError("Leading mask lost container console status or safe context")
     for case in ("console-status-without-cri", "console-status-malformed-json"):
         if by_case[case].body.string_value != "[REDACTED:json]":
             raise AssertionError("Console status relaxed the fail-closed boundary: " + case)
@@ -996,6 +1003,7 @@ def assert_corpus(decoded):
             "useful_operational_text_preserved": True, "correlation_preserved": True,
             "optional_http_route_template_preserved": True, "query_diagnostics_projected": True,
             "container_console_status_preserved_without_credential": True,
+            "container_console_leading_mask_preserves_context": True,
             "kafka_technical_metadata_without_payload": True}
 
 

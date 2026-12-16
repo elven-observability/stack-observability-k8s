@@ -56,6 +56,37 @@ func TestContainerConsoleNumericPrefixKeepsUsefulBodyThroughTwoPrivacyPasses(t *
 	}
 }
 
+func TestContainerConsoleLeadingRedactionsSurviveGatewayReplay(t *testing.T) {
+	const email = "leading.synthetic@example.invalid"
+	const cpf = "529.982.247-25"
+	const secret = "SYNTHETIC_CHECKOUT_REPLAY_PASSWORD"
+	const input = "[200] " + email + " " + cpf + " checkout accepted password=" + secret + " result=approved"
+	const want = "[200] [REDACTED] [REDACTED] checkout accepted password=[REDACTED] result=approved"
+	logs := plog.NewLogs()
+	record := logs.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	record.Attributes().PutStr("log.iostream", "stdout")
+	record.Attributes().PutStr("log.file.path", "/var/log/pods/demo_uid/checkout/0.log")
+	record.Body().SetStr(input)
+
+	for _, stage := range []string{"node", "gateway"} {
+		if _, err := testProcessor().processLogs(context.Background(), logs); err != nil {
+			t.Fatal(err)
+		}
+		wire, err := (&plog.ProtoMarshaler{}).MarshalLogs(logs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		noPrivate(t, string(wire), email, cpf, secret)
+		logs, err = (&plog.ProtoUnmarshaler{}).UnmarshalLogs(wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := logs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Body().Str(); got != want {
+			t.Fatalf("%s body = %q, want %q", stage, got, want)
+		}
+	}
+}
+
 func TestContainerConsoleNumericPrefixDoesNotChangeFailClosedBoundaries(t *testing.T) {
 	const secret = "SYNTHETIC_PRIVATE_BOUNDARY"
 	for _, tc := range []struct {
@@ -71,6 +102,14 @@ func TestContainerConsoleNumericPrefixDoesNotChangeFailClosedBoundaries(t *testi
 		{"array followed by incomplete scalar and punctuation", "[200] false," + secret, "[REDACTED:json]", true, false},
 		{"array followed by scalar and object", `[200] null{"password":"` + secret + `"}`, "[REDACTED:json]", true, false},
 		{"structured suffix", `[200] {"password":"` + secret + `"`, "[REDACTED:json]", true, false},
+		{"existing marker still sanitizes the whole suffix", "[200] [REDACTED] checkout password=" + secret + " result=approved",
+			"[200] [REDACTED] checkout password=[REDACTED] result=approved", true, false},
+		{"marker attached to otherwise clear text", "[200] [REDACTED]checkout password=" + secret, "[REDACTED:json]", true, false},
+		{"marker attached to an opaque value", "[200] [REDACTED]" + secret + " checkout accepted", "[REDACTED:json]", true, false},
+		{"non-generic marker", "[200] [REDACTED:encoding] checkout password=" + secret, "[REDACTED:json]", true, false},
+		{"marker followed by object", `[200] [REDACTED] {"password":"` + secret + `"}`, "[REDACTED:json]", true, false},
+		{"marker followed by array", `[200] [REDACTED] ["` + secret + `"]`, "[REDACTED:json]", true, false},
+		{"marker followed by scalar control", "[200] [REDACTED] null," + secret, "[REDACTED:json]", true, false},
 		{"no separator", "[200]password=" + secret, "[REDACTED:json]", true, false},
 		{"short numeric prefix", "[42] checkout password=" + secret, "[REDACTED:json]", true, false},
 		{"number outside HTTP status range", "[600] checkout password=" + secret, "[REDACTED:json]", true, false},
