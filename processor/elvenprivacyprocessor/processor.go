@@ -45,7 +45,7 @@ func (p *privacyProcessor) processLogs(_ context.Context, data plog.Logs) (plog.
 				if p.config.LogBodyMode == "strict" {
 					record.Body().SetStr(mask)
 				} else {
-					p.sanitizer().valueInPlace(record.Body(), 0, "")
+					p.sanitizer().logBody(record.Body(), record.Attributes())
 				}
 			}
 		}

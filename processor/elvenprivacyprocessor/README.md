@@ -25,6 +25,10 @@ payment-card patterns and labelled identifiers. Encoding layers are bounded.
 JSON is parsed and reserialized recursively rather than editing escaped fragments
 with regex. Bytes, malformed JSON-looking content and exceeded budgets produce
 explicit redaction markers; they never fall back to the raw payload.
+For container stdout/stderr from `/var/log/pods/`, a three-digit HTTP status
+prefix such as `[200] request completed` is kept and the message is sanitized
+as text. JSON-like suffixes, malformed structured data, and unattributed OTLP
+bodies use the previous policy.
 
 In free-form key/value logs, commas, semicolons and ampersands may be part of
 a credential and are not trusted as value boundaries. Quoted/compound sensitive

@@ -243,6 +243,55 @@ func (s *sanitizer) valueInPlace(input pcommon.Value, depth int, key string) {
 	output.CopyTo(input)
 }
 
+// logBody recognizes a bounded [HTTP status] prefix in plain-text container
+// consoles. The common sanitizer still handles the entire message, including
+// credentials. Do not relax the JSON classifier for attributes, application
+// OTLP logs, structured data or malformed JSON candidates.
+func (s *sanitizer) logBody(body pcommon.Value, attributes pcommon.Map) {
+	if body.Type() == pcommon.ValueTypeStr {
+		raw := body.Str()
+		stream, _ := attributes.Get("log.iostream")
+		path, _ := attributes.Get("log.file.path")
+		if (stream.Str() == "stdout" || stream.Str() == "stderr") &&
+			strings.HasPrefix(path.Str(), "/var/log/pods/") && strings.HasSuffix(path.Str(), ".log") &&
+			len(raw) <= s.config.MaxStringBytes && utf8.ValidString(raw) {
+			if prefix, message, ok := splitConsoleHTTPStatusPrefix(raw); ok {
+				body.SetStr(message)
+				s.valueInPlace(body, 0, "")
+				clean := body.Str()
+				if len(prefix)+len(clean) > s.config.MaxStringBytes {
+					body.SetStr("[REDACTED:limit]")
+				} else if !isMarker(clean) {
+					body.SetStr(prefix + clean)
+				}
+				return
+			}
+		}
+	}
+	s.valueInPlace(body, 0, "")
+}
+
+func splitConsoleHTTPStatusPrefix(raw string) (prefix, message string, ok bool) {
+	if len(raw) < 7 || raw[0] != '[' || raw[1] < '1' || raw[1] > '5' ||
+		raw[2] < '0' || raw[2] > '9' || raw[3] < '0' || raw[3] > '9' ||
+		raw[4] != ']' || (raw[5] != ' ' && raw[5] != '\t') {
+		return "", "", false
+	}
+	message = strings.TrimLeft(raw[5:], " \t")
+	// Only ordinary textual console messages are reclassified. Do not reinterpret
+	// array/object/string syntax or raw incomplete/encoded adjacent fragments.
+	if message == "" || !((message[0] >= 'A' && message[0] <= 'Z') ||
+		(message[0] >= 'a' && message[0] <= 'z')) {
+		return "", "", false
+	}
+	// Be conservative even when a JSON atom touches an unexpected delimiter.
+	if strings.HasPrefix(message, "null") || strings.HasPrefix(message, "true") ||
+		strings.HasPrefix(message, "false") {
+		return "", "", false
+	}
+	return raw[:len(raw)-len(message)], message, true
+}
+
 func isExceptionStackTraceKey(key string) bool {
 	// Check only the stack field, never general log bodies, status, or messages.
 	return strings.Contains(strings.ToLower(key), "stack") && normalizedKey(key) == "exceptionstacktrace"
