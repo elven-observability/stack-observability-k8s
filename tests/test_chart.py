@@ -58,6 +58,35 @@ def all_modules():
 
 
 class ChartTests(unittest.TestCase):
+    def test_gateway_preserves_configured_environment_on_metric_datapoints(self):
+        environment_key = "deployment.environment.name"
+        for environment in ("synthetic-production", "synthetic-staging"):
+            with self.subTest(environment=environment):
+                rendered = objects({"cluster": {"environment": environment}})
+                gateway = next(obj for obj in rendered if obj["kind"] == "ConfigMap"
+                               and obj["metadata"]["name"].endswith("-gateway"))
+                config = yaml.safe_load(gateway["data"]["collector.yaml"])
+                processors = config["processors"]
+                self.assertIn(
+                    {"key": environment_key, "value": environment, "action": "upsert"},
+                    processors["resource/identity"]["attributes"],
+                )
+                pipeline = config["service"]["pipelines"]["metrics"]["processors"]
+                self.assertLess(pipeline.index("resource/identity"), pipeline.index("transform/resource_dimensions"))
+                self.assertLess(pipeline.index("transform/resource_dimensions"), pipeline.index("transform/cardinality"))
+                promotions = processors["transform/resource_dimensions"]["metric_statements"][0]["statements"]
+                self.assertIn(
+                    f'set(attributes["{environment_key}"], resource.attributes["{environment_key}"])'
+                    f' where resource.attributes["{environment_key}"] != nil',
+                    promotions,
+                )
+                masks = processors["transform/cardinality"]["metric_statements"][0]["statements"]
+                self.assertEqual(len(masks), 2)
+                for mask in masks:
+                    keys = json.loads(re.search(r"keep_keys\(attributes, (\[.*?\])\)", mask).group(1))
+                    self.assertIn(environment_key, keys)
+                    self.assertNotIn("user.email", keys)
+
     def test_profiles_never_uses_an_unprovisioned_guessed_backend(self):
         self.assertEqual(DEFAULTS["endpoints"]["profiles"], "")
         values = all_modules()
