@@ -35,13 +35,13 @@
       },
       "dockerfile": "images/profiler/Dockerfile",
       "upstream": {
-        "digest": "sha256:9acc2529bc1edb7f5b2bd801dd8334ebc80c158e3a9e5526ecd7c9a273d43189",
+        "digest": "sha256:4477d4f6ab78c7f3aade6bafea56c0e5468b66a9859729152d8086df4db0b510",
         "license": "Apache-2.0",
-        "release": "https://github.com/grafana/alloy/releases/tag/v1.22.0",
-        "repository": "docker.io/grafana/alloy",
+        "release": "https://github.com/grafana/alloy/commit/64501755e637450a144a310c6dc694c098b3a7b0",
+        "repository": "docker.io/grafana/alloy-dev",
         "source": "https://github.com/grafana/alloy",
-        "sourceVersion": "1.22.0",
-        "tag": "v1.22.0"
+        "sourceVersion": "1.23.0-devel-6450175",
+        "tag": "v1.23.0-devel-6450175"
       }
     },
     "beyla": {
